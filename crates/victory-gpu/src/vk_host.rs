@@ -99,10 +99,18 @@ pub struct VkHost {
 }
 
 impl VkHost {
-    pub unsafe fn new(app_name: &str) -> Result<Self, vk::Result> {
-        let entry = unsafe { Entry::load().map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)? };
+    pub unsafe fn new(
+        app_name: &str,
+        hwnd: windows::Win32::Foundation::HWND,
+        hinstance: windows::Win32::Foundation::HINSTANCE,
+    ) -> Result<Self, vk::Result> {
+        let entry = unsafe {
+            Entry::load().map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?
+        };
 
-        let c_app_name = CString::new(app_name).unwrap_or_else(|_| CString::new("victory").unwrap());
+        let c_app_name = CString::new(app_name)
+            .unwrap_or_else(|_| CString::new("victory").unwrap());
+
         let app_info = vk::ApplicationInfo::default()
             .application_name(c_app_name.as_c_str())
             .application_version(vk::make_api_version(0, 0, 1, 0))
@@ -119,80 +127,164 @@ impl VkHost {
             .application_info(&app_info)
             .enabled_extension_names(&instance_extensions);
 
-        let instance = unsafe { entry.create_instance(&create_info, None)? };
+        let instance = unsafe {
+            entry.create_instance(&create_info, None)?
+        };
+
         let surface_loader = surface::Instance::new(&entry, &instance);
-        let win32_surface_loader = win32_surface::Instance::new(&entry, &instance);
+        let win32_surface_loader =
+            win32_surface::Instance::new(&entry, &instance);
 
-        let physical_devices = unsafe { instance.enumerate_physical_devices()? };
-        let physical_device = physical_devices
-            .into_iter()
-            .find(|&pd| {
-                let props = unsafe { instance.get_physical_device_properties(pd) };
-                props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
-            })
-            .or_else(|| unsafe {
-                instance
-                    .enumerate_physical_devices()
-                    .ok()
-                    .and_then(|v| v.into_iter().next())
-            })
-            .ok_or(vk::Result::ERROR_DEVICE_LOST)?;
+        // Create the presentation surface before selecting a GPU or queues.
+        let surface_info = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(hinstance.0 as isize)
+            .hwnd(hwnd.0 as isize);
 
-        let queue_props = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-        let mut graphics = None;
-        let mut transfer = None;
+        let surface_handle = unsafe {
+            win32_surface_loader.create_win32_surface(&surface_info, None)?
+        };
 
-        for (idx, family) in queue_props.iter().enumerate() {
-            let idx_u32 = idx as u32;
-            if graphics.is_none() && family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-                graphics = Some(idx_u32);
+        let physical_devices = unsafe {
+            instance.enumerate_physical_devices()?
+        };
+
+        let mut selected = None;
+
+        for physical_device in physical_devices {
+            let properties = unsafe {
+                instance.get_physical_device_properties(physical_device)
+            };
+
+            let queue_props = unsafe {
+                instance.get_physical_device_queue_family_properties(
+                    physical_device,
+                )
+            };
+
+            let mut graphics = None;
+            let mut transfer = None;
+            let mut present = None;
+
+            for (index, family) in queue_props.iter().enumerate() {
+                if family.queue_count == 0 {
+                    continue;
+                }
+
+                let index = index as u32;
+
+                if graphics.is_none()
+                    && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                {
+                    graphics = Some(index);
+                }
+
+                if transfer.is_none()
+                    && family.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                    && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                {
+                    transfer = Some(index);
+                }
+
+                let supports_present = unsafe {
+                    surface_loader.get_physical_device_surface_support(
+                        physical_device,
+                        index,
+                        surface_handle,
+                    )?
+                };
+
+                if supports_present && present.is_none() {
+                    present = Some(index);
+                }
             }
-            if transfer.is_none()
-                && family.queue_flags.contains(vk::QueueFlags::TRANSFER)
-                && !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-            {
-                transfer = Some(idx_u32);
+
+            if let (Some(graphics), Some(present)) = (graphics, present) {
+                let transfer = transfer.unwrap_or(graphics);
+
+                let candidate = (
+                    physical_device,
+                    graphics,
+                    transfer,
+                    present,
+                    properties.device_type,
+                );
+
+                let prefer_discrete =
+                    properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+
+                if selected.is_none()
+                    || prefer_discrete
+                {
+                    selected = Some(candidate);
+                }
+
+                if prefer_discrete {
+                    break;
+                }
             }
         }
 
-        let graphics_idx = graphics.ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-        let transfer_idx = transfer.unwrap_or(graphics_idx);
-        let present_idx = graphics_idx;
+        let (
+            physical_device,
+            graphics_idx,
+            transfer_idx,
+            present_idx,
+            _device_type,
+        ) = selected.ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
 
-        let unique_indices: Vec<u32> = queue_props
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, family)| {
-                (family.queue_count > 0).then_some(idx as u32)
-            })
-            .collect();
+        let mut unique_indices = vec![
+            graphics_idx,
+            transfer_idx,
+            present_idx,
+        ];
+
+        unique_indices.sort_unstable();
+        unique_indices.dedup();
 
         let priorities = [1.0_f32];
-        let queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_indices
-            .iter()
-            .map(|&family_index| {
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family_index)
-                    .queue_priorities(&priorities)
-            })
-            .collect();
+
+        let queue_create_infos: Vec<vk::DeviceQueueCreateInfo> =
+            unique_indices
+                .iter()
+                .map(|&index| {
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(index)
+                        .queue_priorities(&priorities)
+                })
+                .collect();
 
         let device_extensions = [swapchain::NAME.as_ptr()];
+
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
             .enabled_extension_names(&device_extensions);
 
-        let device = unsafe { instance.create_device(physical_device, &device_create_info, None)? };
-        let graphics_queue = unsafe { device.get_device_queue(graphics_idx, 0) };
-        let transfer_queue = unsafe { device.get_device_queue(transfer_idx, 0) };
-        let present_queue = unsafe { device.get_device_queue(present_idx, 0) };
+        let device = unsafe {
+            instance.create_device(
+                physical_device,
+                &device_create_info,
+                None,
+            )?
+        };
+
+        let graphics_queue = unsafe {
+            device.get_device_queue(graphics_idx, 0)
+        };
+
+        let transfer_queue = unsafe {
+            device.get_device_queue(transfer_idx, 0)
+        };
+
+        let present_queue = unsafe {
+            device.get_device_queue(present_idx, 0)
+        };
 
         let mut host = Self {
             entry,
             instance,
             surface_loader,
             win32_surface_loader,
-            surface: None,
+            surface: Some(surface_handle),
             physical_device,
             device,
             queues: QueueFamilies {
@@ -207,7 +299,10 @@ impl VkHost {
             uploader: None,
         };
 
-        host.uploader = Some(unsafe { host.init_staging_uploader(16 * 1024 * 1024)? });
+        host.uploader = Some(unsafe {
+            host.init_staging_uploader(16 * 1024 * 1024)?
+        });
+
         Ok(host)
     }
 
@@ -312,49 +407,6 @@ impl VkHost {
             image,
             memory,
         })
-    }
-
-    pub unsafe fn create_win32_surface(
-        &mut self,
-        hinstance: isize,
-        hwnd: isize,
-    ) -> Result<vk::SurfaceKHR, vk::Result> {
-        let info = vk::Win32SurfaceCreateInfoKHR::default()
-            .hinstance(hinstance)
-            .hwnd(hwnd);
-        let surf = unsafe { self.win32_surface_loader.create_win32_surface(&info, None)? };
-
-        let queue_props = unsafe {
-            self.instance
-                .get_physical_device_queue_family_properties(self.physical_device)
-        };
-        let mut chosen_present: Option<u32> = None;
-
-        let graphics_supported = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_support(self.physical_device, self.queues.graphics, surf)?
-        };
-        if graphics_supported {
-            chosen_present = Some(self.queues.graphics);
-        } else {
-            for (idx, _) in queue_props.iter().enumerate() {
-                let q_idx = idx as u32;
-                let supported = unsafe {
-                    self.surface_loader
-                        .get_physical_device_surface_support(self.physical_device, q_idx, surf)?
-                };
-                if supported {
-                    chosen_present = Some(q_idx);
-                    break;
-                }
-            }
-        }
-
-        let present_idx = chosen_present.ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-        self.queues.present = present_idx;
-        self.present_queue = unsafe { self.device.get_device_queue(present_idx, 0) };
-        self.surface = Some(surf);
-        Ok(surf)
     }
 
     pub unsafe fn create_swapchain(&mut self, width: u32, height: u32) -> Result<(), vk::Result> {
