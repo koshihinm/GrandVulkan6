@@ -125,6 +125,75 @@ impl Drop for VkImageAllocation {
     }
 }
 
+/// Owned Vulkan shader module. Drop before destroying its VkHost.
+pub struct VkShaderModule {
+    device: Device,
+    pub handle: vk::ShaderModule,
+}
+
+impl Drop for VkShaderModule {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_shader_module(self.handle, None) };
+    }
+}
+
+pub struct VkDescriptorSetLayout {
+    device: Device,
+    pub handle: vk::DescriptorSetLayout,
+}
+
+impl Drop for VkDescriptorSetLayout {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_descriptor_set_layout(self.handle, None);
+        }
+    }
+}
+
+pub struct VkDescriptorPool {
+    device: Device,
+    pub handle: vk::DescriptorPool,
+}
+
+impl VkDescriptorPool {
+    pub unsafe fn allocate_sets(
+        &self,
+        layouts: &[vk::DescriptorSetLayout],
+    ) -> Result<Vec<vk::DescriptorSet>, vk::Result> {
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.handle)
+            .set_layouts(layouts);
+        unsafe { self.device.allocate_descriptor_sets(&info) }
+    }
+}
+
+impl Drop for VkDescriptorPool {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_descriptor_pool(self.handle, None) };
+    }
+}
+
+pub struct VkPipelineLayout {
+    device: Device,
+    pub handle: vk::PipelineLayout,
+}
+
+impl Drop for VkPipelineLayout {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_pipeline_layout(self.handle, None) };
+    }
+}
+
+pub struct VkPipeline {
+    device: Device,
+    pub handle: vk::Pipeline,
+}
+
+impl Drop for VkPipeline {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_pipeline(self.handle, None) };
+    }
+}
 pub struct VkHost {
     pub entry: Entry,
     pub instance: Instance,
@@ -143,6 +212,187 @@ pub struct VkHost {
 }
 
 impl VkHost {
+    /// Create a shader module from validated SPIR-V words.
+    pub fn create_shader_module(
+        &self,
+        spirv: &[u32],
+    ) -> Result<VkShaderModule, vk::Result> {
+        if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+
+        let info = vk::ShaderModuleCreateInfo::default().code(spirv);
+        let handle = unsafe { self.device.create_shader_module(&info, None)? };
+
+        Ok(VkShaderModule {
+            device: self.device.clone(),
+            handle,
+        })
+    }
+
+    pub fn create_descriptor_set_layout(
+        &self,
+        bindings: &[vk::DescriptorSetLayoutBinding<'_>],
+    ) -> Result<VkDescriptorSetLayout, vk::Result> {
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(bindings);
+        let handle = unsafe {
+            self.device.create_descriptor_set_layout(&info, None)?
+        };
+
+        Ok(VkDescriptorSetLayout {
+            device: self.device.clone(),
+            handle,
+        })
+    }
+
+    pub fn create_descriptor_pool(
+        &self,
+        max_sets: u32,
+        sizes: &[vk::DescriptorPoolSize],
+        flags: vk::DescriptorPoolCreateFlags,
+    ) -> Result<VkDescriptorPool, vk::Result> {
+        if max_sets == 0 {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .flags(flags)
+            .max_sets(max_sets)
+            .pool_sizes(sizes);
+        let handle = unsafe {
+            self.device.create_descriptor_pool(&info, None)?
+        };
+
+        Ok(VkDescriptorPool {
+            device: self.device.clone(),
+            handle,
+        })
+    }
+
+    pub fn create_pipeline_layout(
+        &self,
+        set_layouts: &[vk::DescriptorSetLayout],
+        push_constants: &[vk::PushConstantRange],
+    ) -> Result<VkPipelineLayout, vk::Result> {
+        let info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(set_layouts)
+            .push_constant_ranges(push_constants);
+        let handle = unsafe {
+            self.device.create_pipeline_layout(&info, None)?
+        };
+
+        Ok(VkPipelineLayout {
+            device: self.device.clone(),
+            handle,
+        })
+    }
+
+    pub fn create_compute_pipeline(
+        &self,
+        layout: &VkPipelineLayout,
+        shader: &VkShaderModule,
+        entry: &std::ffi::CStr,
+    ) -> Result<VkPipeline, vk::Result> {
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader.handle)
+            .name(entry);
+
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout.handle);
+
+        let handles = unsafe {
+            self.device.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[info],
+                None,
+            )
+        };
+
+        match handles {
+            Ok(mut handles) => Ok(VkPipeline {
+                device: self.device.clone(),
+                handle: handles.remove(0),
+            }),
+            Err((partial, error)) => {
+                unsafe {
+                    for handle in partial {
+                        self.device.destroy_pipeline(handle, None);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn create_graphics_pipelines(
+        &self,
+        infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+    ) -> Result<Vec<VkPipeline>, vk::Result> {
+        let handles = unsafe {
+            self.device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                infos,
+                None,
+            )
+        };
+
+        match handles {
+            Ok(handles) => Ok(handles
+                .into_iter()
+                .map(|handle| VkPipeline {
+                    device: self.device.clone(),
+                    handle,
+                })
+                .collect()),
+            Err((partial, error)) => {
+                unsafe {
+                    for handle in partial {
+                        self.device.destroy_pipeline(handle, None);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Bind a compute pipeline and descriptor sets, then dispatch workgroups.
+    pub unsafe fn cmd_dispatch(
+        &self,
+        commands: vk::CommandBuffer,
+        pipeline: &VkPipeline,
+        layout: &VkPipelineLayout,
+        sets: &[vk::DescriptorSet],
+        groups: [u32; 3],
+    ) {
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                commands,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.handle,
+            );
+
+            if !sets.is_empty() {
+                self.device.cmd_bind_descriptor_sets(
+                    commands,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout.handle,
+                    0,
+                    sets,
+                    &[],
+                );
+            }
+
+            self.device.cmd_dispatch(
+                commands,
+                groups[0],
+                groups[1],
+                groups[2],
+            );
+        }
+    }
     pub unsafe fn new(
         app_name: &str,
         hwnd: windows::Win32::Foundation::HWND,
