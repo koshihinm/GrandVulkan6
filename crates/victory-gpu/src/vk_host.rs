@@ -368,6 +368,16 @@ impl VkHost {
                 .get_physical_device_surface_formats(self.physical_device, surf)?
         };
 
+        if formats.is_empty() {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        }
+
+        let required_usage =
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
+        if !caps.supported_usage_flags.contains(required_usage) {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        }
+
         let chosen_format = formats
             .iter()
             .copied()
@@ -412,7 +422,13 @@ impl VkHost {
             .old_swapchain(old_swapchain);
 
         let handle = unsafe { loader.create_swapchain(&create_info, None)? };
-        let images = unsafe { loader.get_swapchain_images(handle)? };
+        let images = match unsafe { loader.get_swapchain_images(handle) } {
+            Ok(images) => images,
+            Err(error) => {
+                unsafe { loader.destroy_swapchain(handle, None) };
+                return Err(error);
+            }
+        };
 
         if let Some(prev) = self.swapchain.take() {
             unsafe { prev.loader.destroy_swapchain(prev.handle, None) };
