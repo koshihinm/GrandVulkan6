@@ -15,6 +15,7 @@ victory-formats.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

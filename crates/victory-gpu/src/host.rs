@@ -57,6 +57,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    #[cfg(feature = "vulkan-backend")]
+    pub(crate) vulkan: Mutex<Option<crate::vk_host::VkHost>>,
     /// 1-descriptor shader-visible fallback heaps bound when a command list
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -966,6 +968,18 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        #[cfg(feature = "vulkan-backend")]
+        let vulkan = if std::env::var("VICTORY_BACKEND").as_deref() == Ok("vulkan") {
+            match crate::vk_host::VkHost::new("Victory") {
+                Ok(vk) => Some(vk),
+                Err(e) => {
+                    tracing::error!(error = ?e, "Vulkan host initialization failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -982,6 +996,8 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            #[cfg(feature = "vulkan-backend")]
+            vulkan: Mutex::new(vulkan),
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -1155,6 +1171,8 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    #[cfg(feature = "vulkan-backend")]
+    vulkan_commands: Option<Mutex<crate::vk_host::VkCommandContext>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4136,6 +4154,19 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            #[cfg(feature = "vulkan-backend")]
+            let vulkan_commands = self
+                .vulkan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|vk| match vk.create_command_context() {
+                    Ok(commands) => Some(Mutex::new(commands)),
+                    Err(error) => {
+                        tracing::warn!(error = ?error, "could not create Vulkan command context");
+                        None
+                    }
+                });
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4166,6 +4197,8 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list,
+                #[cfg(feature = "vulkan-backend")]
+                vulkan_commands,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6420,6 +6453,15 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        #[cfg(feature = "vulkan-backend")]
+        if let Some(commands) = &self.vulkan_commands {
+            let mut commands = commands.lock().unwrap_or_else(|e| e.into_inner());
+            let reset = unsafe { commands.reset() };
+            let begun = reset.and_then(|()| unsafe { commands.begin() });
+            if let Err(e) = begun {
+                fail(format_args!("Vulkan command reset failed: {e:?}"));
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -9416,7 +9458,13 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
-        self.log_video_memory("right before the swap chain is made");
+        #[cfg(feature = "vulkan-backend")]
+        #[cfg(feature = "vulkan-backend")]
+        if let Ok(mut vk_guard) = self.vulkan.lock() {
+            if let Some(_vk_host) = vk_guard.as_mut() {
+                // Bypassing Vulkan Win32 surface/swapchain creation here to test HWND swapchain behavior.
+            }
+        }
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -9474,7 +9522,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -10829,4 +10877,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(None), 10_000);
     }
 }
+
+
+
 

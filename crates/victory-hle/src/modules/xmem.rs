@@ -283,28 +283,33 @@ fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
         Some(&at) => at,
-        // Looked up once the title is mapped, which is before it runs.
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
                 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                // SAFETY: a mapped image and a NUL-terminated name.
                 let at = unsafe {
                     GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
                 }
                 .map_or(0, |f| f as usize);
-                tracing::info!(found = at != 0, "xmem allocation hooks");
+                tracing::info!(base = format_args!("{base:#x}"), export = format_args!("{at:#x}"), "xmem hook export lookup");
                 at
             }),
-            None => 0,
+            None => {
+                tracing::warn!("xmem hook lookup requested before main image registration");
+                0
+            }
         },
     };
     if at == 0 {
         return [0; 2];
     }
-    // SAFETY: the export is two routine pointers.
-    unsafe { (at as *const [usize; 2]).read() }
+    let hooks = unsafe { (at as *const [usize; 2]).read() };
+    tracing::info!(
+        alloc = format_args!("{:#x}", hooks[0]),
+        free = format_args!("{:#x}", hooks[1]),
+        "xmem allocation hook callbacks"
+    );
+    hooks
 }
-
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {

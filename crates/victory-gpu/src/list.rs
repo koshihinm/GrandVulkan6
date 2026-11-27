@@ -185,7 +185,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     let found = unsafe { (*this.cast::<List>()).host.as_ref() };
-    if let Some(list) = found {
+    if let Some(_list) = found {
         // Kept for a host library that is given the title's list in a form
         // we cannot cast (`crate::external`): the title is recording on this
         // thread, and this is the list it records into.
