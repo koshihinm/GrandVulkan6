@@ -1,4 +1,4 @@
-#![cfg(feature = "vulkan-backend")]
+﻿#![cfg(feature = "vulkan-backend")]
 
 use ash::{
     khr::{surface, swapchain, win32_surface},
@@ -27,6 +27,14 @@ pub struct StagingUploader {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub capacity: vk::DeviceSize,
+}
+// Synchronization and command resources for the first single-frame presenter.
+pub struct PresentContext {
+    pub pool: vk::CommandPool,
+    pub cmd: vk::CommandBuffer,
+    pub image_available: vk::Semaphore,
+    pub render_finished: vk::Semaphore,
+    pub fence: vk::Fence,
 }
 
 /// An independently owned Vulkan command pool and primary command buffer.
@@ -71,11 +79,46 @@ pub struct VkImageAllocation {
     device: Device,
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
+    pub view: Option<vk::ImageView>,
+}
+
+impl VkImageAllocation {
+    /// Create an image view owned by this allocation.
+    pub unsafe fn create_view(
+        &mut self,
+        format: vk::Format,
+        view_type: vk::ImageViewType,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<vk::ImageView, vk::Result> {
+        if let Some(view) = self.view {
+            return Ok(view);
+        }
+
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(view_type)
+            .format(format)
+            .subresource_range(range);
+
+        let view = unsafe { self.device.create_image_view(&info, None)? };
+        self.view = Some(view);
+        Ok(view)
+    }
 }
 
 impl Drop for VkImageAllocation {
     fn drop(&mut self) {
         unsafe {
+            if let Some(view) = self.view.take() {
+                self.device.destroy_image_view(view, None);
+            }
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);
         }
@@ -96,6 +139,7 @@ pub struct VkHost {
     pub present_queue: vk::Queue,
     pub swapchain: Option<SwapchainState>,
     pub uploader: Option<StagingUploader>,
+    pub present: Option<PresentContext>,
 }
 
 impl VkHost {
@@ -297,6 +341,7 @@ impl VkHost {
             present_queue,
             swapchain: None,
             uploader: None,
+            present: None,
         };
 
         host.uploader = Some(unsafe {
@@ -406,6 +451,7 @@ impl VkHost {
             device: self.device.clone(),
             image,
             memory,
+            view: None,
         })
     }
 
@@ -425,7 +471,7 @@ impl VkHost {
         }
 
         let required_usage =
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
+            vk::ImageUsageFlags::TRANSFER_DST;
         if !caps.supported_usage_flags.contains(required_usage) {
             return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
         }
@@ -483,7 +529,7 @@ impl VkHost {
             .image_color_space(chosen_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
             .image_sharing_mode(sharing_mode)
             .queue_family_indices(queue_families)
             .pre_transform(caps.current_transform)
@@ -703,6 +749,176 @@ impl VkHost {
         }
         Ok(())
     }
+    pub fn init_present_context(&mut self) -> Result<(), vk::Result> {
+        if self.present.is_some() {
+            return Ok(());
+        }
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.queues.graphics)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+
+        let pool = unsafe {
+            self.device.create_command_pool(&pool_info, None)?
+        };
+
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+
+        let cmd = unsafe {
+            self.device.allocate_command_buffers(&alloc_info)?[0]
+        };
+
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        let image_available = unsafe {
+            self.device.create_semaphore(&semaphore_info, None)?
+        };
+        let render_finished = unsafe {
+            self.device.create_semaphore(&semaphore_info, None)?
+        };
+
+        let fence_info = vk::FenceCreateInfo::default()
+            .flags(vk::FenceCreateFlags::SIGNALED);
+        let fence = unsafe {
+            self.device.create_fence(&fence_info, None)?
+        };
+
+        self.present = Some(PresentContext {
+            pool,
+            cmd,
+            image_available,
+            render_finished,
+            fence,
+        });
+
+        Ok(())
+    }
+
+    /// Acquire, clear, and present one swapchain image.
+    pub unsafe fn present_clear(&mut self, colour: [f32; 4]) -> Result<(), vk::Result> {
+        if self.swapchain.is_none() {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+
+        self.init_present_context()?;
+
+        let frame = self.present.as_ref().unwrap();
+        let swapchain = self.swapchain.as_ref().unwrap();
+
+        unsafe {
+            self.device.wait_for_fences(&[frame.fence], true, u64::MAX)?;
+
+            let (image_index, _) = swapchain.loader.acquire_next_image(
+                swapchain.handle,
+                u64::MAX,
+                frame.image_available,
+                vk::Fence::null(),
+            )?;
+
+            self.device.reset_command_pool(
+                frame.pool,
+                vk::CommandPoolResetFlags::empty(),
+            )?;
+
+            let begin = vk::CommandBufferBeginInfo::default();
+            self.device.begin_command_buffer(frame.cmd, &begin)?;
+
+            let image = swapchain.images[image_index as usize];
+
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1);
+
+            let to_transfer = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+
+            self.device.cmd_pipeline_barrier(
+                frame.cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_transfer],
+            );
+
+            let clear = vk::ClearColorValue { float32: colour };
+            self.device.cmd_clear_color_image(
+                frame.cmd,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear,
+                &[range],
+            );
+
+            let to_present = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+
+            self.device.cmd_pipeline_barrier(
+                frame.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_present],
+            );
+
+            self.device.end_command_buffer(frame.cmd)?;
+            self.device.reset_fences(&[frame.fence])?;
+
+            let wait_semaphores = [frame.image_available];
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let command_buffers = [frame.cmd];
+            let signal_semaphores = [frame.render_finished];
+
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&command_buffers)
+                .signal_semaphores(&signal_semaphores);
+
+            self.device.queue_submit(
+                self.graphics_queue,
+                &[submit],
+                frame.fence,
+            )?;
+
+            let swapchains = [swapchain.handle];
+            let image_indices = [image_index];
+            let present_info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signal_semaphores)
+                .swapchains(&swapchains)
+                .image_indices(&image_indices);
+
+            swapchain.loader.queue_present(self.present_queue, &present_info)?;
+
+            // Prototype safety: ensure the presentation wait has consumed
+            // render_finished before reusing this single semaphore.
+            self.device.queue_wait_idle(self.present_queue)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl Drop for VkHost {
@@ -715,6 +931,12 @@ impl Drop for VkHost {
                 self.device.free_memory(u.memory, None);
                 self.device.destroy_command_pool(u.pool, None);
             }
+            if let Some(p) = self.present.take() {
+                self.device.destroy_fence(p.fence, None);
+                self.device.destroy_semaphore(p.render_finished, None);
+                self.device.destroy_semaphore(p.image_available, None);
+                self.device.destroy_command_pool(p.pool, None);
+            }
             if let Some(sc) = self.swapchain.take() {
                 sc.loader.destroy_swapchain(sc.handle, None);
             }
@@ -726,3 +948,4 @@ impl Drop for VkHost {
         }
     }
 }
+

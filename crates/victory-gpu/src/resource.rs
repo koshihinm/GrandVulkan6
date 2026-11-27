@@ -1,4 +1,4 @@
-//! Heaps, committed and placed resources, and resource sizes.
+﻿//! Heaps, committed and placed resources, and resource sizes.
 //!
 //! Heaps and resources are host memory and a resource's GPU address is its
 //! CPU address, as on the console; textures also get a host copy, and
@@ -453,7 +453,7 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) through: Option<HostResourceHandle>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -498,7 +498,7 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a HostResourceHandle> {
     if this.is_null() {
         return None;
     }
@@ -513,7 +513,7 @@ pub(crate) fn twin_resource<'a>(
 #[cfg(windows)]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a HostResourceHandle> {
     if this.is_null() {
         return None;
     }
@@ -539,7 +539,7 @@ pub(crate) fn twin_plane_resource<'a>(
 #[cfg(windows)]
 fn twin_texture(
     desc: &ResourceDesc,
-    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    depth: &HostResourceHandle,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1240,6 +1240,29 @@ struct Resource {
     host: Hosted,
 }
 
+// Backend-specific handle for a host texture. This is the first seam for
+// replacing D3D12 resource ownership with native Vulkan image ownership.
+#[cfg(windows)]
+type HostResourceHandle = windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+/// Native Vulkan allocation for a host texture.
+#[cfg(all(windows, feature = "vulkan-backend"))]
+pub(crate) struct VulkanTexture {
+    pub(crate) device: ash::Device,
+    pub(crate) image: ash::vk::Image,
+    pub(crate) memory: ash::vk::DeviceMemory,
+}
+
+#[cfg(all(windows, feature = "vulkan-backend"))]
+impl Drop for VulkanTexture {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
@@ -1248,7 +1271,10 @@ struct Resource {
 /// lists that name it).
 #[cfg(windows)]
 pub(crate) struct HostTexture {
-    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) texture: HostResourceHandle,
+    /// Native Vulkan allocation, when this texture is Vulkan-backed.
+    #[cfg(feature = "vulkan-backend")]
+    pub(crate) vulkan: Option<VulkanTexture>,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -1736,7 +1762,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_made<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a HostResourceHandle> {
     if this.is_null() {
         return None;
     }
@@ -1747,7 +1773,7 @@ pub(crate) fn host_made<'a>(
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
 /// the adapter does not report one): up to 2 GiB, capped at a quarter of the
-/// reported budget so 4â€“6 GiB cards do not bypass the budget check early.
+/// reported budget so 4Ã¢â‚¬â€œ6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
@@ -2355,7 +2381,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
 
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
-fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
+fn host_bytes(texture: &HostResourceHandle) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -2372,7 +2398,7 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    fn new(texture: HostResourceHandle, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -2381,6 +2407,8 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             texture,
+            #[cfg(feature = "vulkan-backend")]
+            vulkan: None,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
@@ -2397,7 +2425,7 @@ impl HostTexture {
     /// A texture made without memory of its own (`crate::tiles`): counted
     /// as a host texture of no bytes.
     fn new_tiled(
-        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        texture: HostResourceHandle,
         state: u32,
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
@@ -2406,6 +2434,8 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
             texture,
+            #[cfg(feature = "vulkan-backend")]
+            vulkan: None,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
@@ -2493,7 +2523,7 @@ pub fn title_texture_numbers(this: This) -> Option<(u32, u64, u32, u16, u16, u32
 
 pub(crate) fn host_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a HostResourceHandle> {
     if this.is_null() {
         return None;
     }
@@ -2539,7 +2569,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<HostResourceHandle> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2551,7 +2581,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<HostResourceHandle> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -4705,3 +4735,10 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
+
+
+
+
+
+
+

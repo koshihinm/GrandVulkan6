@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "victory"
 description = "Command-line front end: inspect, census, convert, run."
 version.workspace = true
@@ -12,6 +12,7 @@ victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
+victory-gpu.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 anyhow.workspace = true
@@ -21,6 +22,7 @@ clap.workspace = true
 walkdir.workspace = true
 
 [features]
+vulkan-backend = ["victory-gpu/vulkan-backend"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -32,3 +34,4 @@ diagnostics = [
 
 [lints]
 workspace = true
+

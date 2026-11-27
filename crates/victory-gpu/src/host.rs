@@ -969,17 +969,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         #[cfg(feature = "vulkan-backend")]
-        let vulkan = if std::env::var("VICTORY_BACKEND").as_deref() == Ok("vulkan") {
-            match crate::vk_host::VkHost::new("Victory") {
-                Ok(vk) => Some(vk),
-                Err(e) => {
-                    tracing::error!(error = ?e, "Vulkan host initialization failed");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let vulkan = None;
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -9156,6 +9146,63 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        #[cfg(feature = "vulkan-backend")]
+        if std::env::var("VICTORY_BACKEND").as_deref() == Ok("vulkan") {
+            let width = std::env::var("VICTORY_WIDTH")
+                .ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1280);
+            let height = std::env::var("VICTORY_HEIGHT")
+                .ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(720);
+
+            let hwnd = match title_window() {
+                Some(hwnd) => hwnd,
+                None => match window(width, height) {
+                    Ok(hwnd) => hwnd,
+                    Err(e) => {
+                        tracing::error!(error = %e, "Vulkan window creation failed");
+                        return None;
+                    }
+                },
+            };
+
+            let hinstance = match unsafe { GetModuleHandleW(None) } {
+                Ok(module) => windows::Win32::Foundation::HINSTANCE(module.0),
+                Err(e) => {
+                    tracing::error!(error = %e, "Vulkan module handle lookup failed");
+                    return None;
+                }
+            };
+
+            let mut guard = self.vulkan.lock().unwrap_or_else(|e| e.into_inner());
+
+            if guard.is_none() {
+                match unsafe { crate::vk_host::VkHost::new("Victory", hwnd, hinstance) } {
+                    Ok(vk) => {
+                        *guard = Some(vk);
+                        tracing::info!("Native Vulkan presenter initialized");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "Vulkan initialization failed");
+                        return None;
+                    }
+                }
+            }
+
+            let vk = guard.as_mut()?;
+
+            if vk.swapchain.is_none() {
+                if let Err(e) = unsafe { vk.create_swapchain(width, height) } {
+                    tracing::error!(error = ?e, "Vulkan swapchain creation failed");
+                    return None;
+                }
+            }
+
+            if let Err(e) = unsafe { vk.present_clear([0.08, 0.12, 0.20, 1.0]) } {
+                tracing::error!(error = ?e, "Vulkan frame presentation failed");
+                return None;
+            }
+
+            return Some(false);
+        }
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -9459,10 +9506,33 @@ impl Host {
             None => window(width, height)?,
         };
         #[cfg(feature = "vulkan-backend")]
-        #[cfg(feature = "vulkan-backend")]
-        if let Ok(mut vk_guard) = self.vulkan.lock() {
-            if let Some(_vk_host) = vk_guard.as_mut() {
-                // Bypassing Vulkan Win32 surface/swapchain creation here to test HWND swapchain behavior.
+        if std::env::var("VICTORY_BACKEND").as_deref() == Ok("vulkan") {
+            let mut vk_guard = self.vulkan.lock().unwrap_or_else(|e| e.into_inner());
+
+            if vk_guard.is_none() {
+                let hinstance = unsafe {
+                    GetModuleHandleW(None)
+                        .map(|module| windows::Win32::Foundation::HINSTANCE(module.0))
+                        .map_err(|e| {
+                            tracing::error!(error = %e, "could not get Win32 instance for Vulkan");
+                            e
+                        })?
+                };
+
+                match unsafe {
+                    crate::vk_host::VkHost::new("Victory", hwnd, hinstance)
+                } {
+                    Ok(vk) => {
+                        *vk_guard = Some(vk);
+                        tracing::info!("Vulkan host initialized for presentation window");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "Vulkan host initialization failed");
+                        return Err(windows::core::Error::from_hresult(
+                            windows::Win32::Foundation::E_FAIL,
+                        ));
+                    }
+                }
             }
         }
         // SAFETY: plain object creation for our window.
