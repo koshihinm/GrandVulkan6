@@ -175,6 +175,22 @@ struct RootSignature {
     /// The serialized form, kept for translating pipelines later.
     blob: Vec<u8>,
 }
+impl RootSignature {
+    #[cfg(feature = "vulkan-backend")]
+    pub(crate) fn serialized_blob(&self) -> &[u8] {
+        &self.blob
+    }
+}
+/// Copies the serialized root signature associated with a title handle.
+#[cfg(feature = "vulkan-backend")]
+pub(crate) fn serialized_blob(this: This) -> Option<Vec<u8>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the handle is a live RootSignature object owned by this module.
+    let root = unsafe { &*this.cast::<RootSignature>() };
+    Some(root.serialized_blob().to_vec())
+}
 
 /// Device method.
 pub(crate) extern "system" fn create(

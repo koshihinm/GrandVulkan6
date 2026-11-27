@@ -411,7 +411,10 @@ struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
+    /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
+    #[cfg(feature = "vulkan-backend")]
+    root_blob: Option<Vec<u8>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
@@ -659,6 +662,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
+    #[cfg(feature = "vulkan-backend")] root_blob: Option<Vec<u8>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
@@ -687,6 +691,8 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         shaders,
+        #[cfg(feature = "vulkan-backend")]
+        root_blob,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -707,6 +713,8 @@ pub(crate) extern "system" fn create_graphics(
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
+        #[cfg(feature = "vulkan-backend")]
+        crate::root::serialized_blob(desc.root),
         #[cfg(windows)]
         None,
         iid,
@@ -727,6 +735,8 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
+        #[cfg(feature = "vulkan-backend")]
+        crate::root::serialized_blob(desc.root),
         #[cfg(windows)]
         None,
         iid,
@@ -801,12 +811,22 @@ pub(crate) extern "system" fn create_stream(
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
+    #[cfg(feature = "vulkan-backend")]
+    let mut root_blob = None;
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
+        #[cfg(feature = "vulkan-backend")]
+        if kind == 0 {
+            // SAFETY: root-signature stream subobjects store the handle at +8.
+            let root = unsafe {
+                desc.stream.add(at + 8).cast::<This>().read_unaligned()
+            };
+            root_blob = crate::root::serialized_blob(root);
+        }
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
                 kind,
@@ -834,6 +854,8 @@ pub(crate) extern "system" fn create_stream(
     }
     hand_out(
         shaders,
+        #[cfg(feature = "vulkan-backend")]
+        root_blob,
         #[cfg(windows)]
         Some(Box::new(graphics)),
         iid,
