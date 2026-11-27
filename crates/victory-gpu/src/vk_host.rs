@@ -327,34 +327,6 @@ impl VkHost {
                 })
                 .collect();
 
-        // Native bindless descriptor heaps require Vulkan descriptor indexing.
-        let mut supported_descriptor_indexing =
-            vk::PhysicalDeviceDescriptorIndexingFeatures::default();
-        let mut supported_features = vk::PhysicalDeviceFeatures2::default();
-        let _ = supported_features.push_next(&mut supported_descriptor_indexing);
-
-        unsafe {
-            instance.get_physical_device_features2(
-                physical_device,
-                &mut supported_features,
-            );
-        }
-
-        if supported_descriptor_indexing.runtime_descriptor_array != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_partially_bound != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_variable_descriptor_count != vk::TRUE
-            || supported_descriptor_indexing.shader_sampled_image_array_non_uniform_indexing != vk::TRUE
-            || supported_descriptor_indexing.shader_storage_image_array_non_uniform_indexing != vk::TRUE
-            || supported_descriptor_indexing.shader_storage_buffer_array_non_uniform_indexing != vk::TRUE
-            || supported_descriptor_indexing.shader_uniform_buffer_array_non_uniform_indexing != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_sampled_image_update_after_bind != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_storage_image_update_after_bind != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_storage_buffer_update_after_bind != vk::TRUE
-            || supported_descriptor_indexing.descriptor_binding_uniform_buffer_update_after_bind != vk::TRUE
-        {
-            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
-        }
-
         let mut enabled_descriptor_indexing =
             vk::PhysicalDeviceDescriptorIndexingFeatures::default();
         enabled_descriptor_indexing.runtime_descriptor_array = vk::TRUE;
