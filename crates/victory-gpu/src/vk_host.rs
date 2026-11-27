@@ -1,4 +1,4 @@
-﻿#![cfg(feature = "vulkan-backend")]
+#![cfg(feature = "vulkan-backend")]
 
 use ash::{
     khr::{surface, swapchain, win32_surface},
@@ -199,6 +199,36 @@ impl VkHost {
                 instance.get_physical_device_properties(physical_device)
             };
 
+            // Reject GPUs that cannot support the bindless descriptor model.
+            let mut descriptor_features =
+                vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default();
+            let _ = features.push_next(&mut descriptor_features);
+
+            unsafe {
+                instance.get_physical_device_features2(
+                    physical_device,
+                    &mut features,
+                );
+            }
+
+            let descriptor_indexing_supported =
+                descriptor_features.runtime_descriptor_array == vk::TRUE
+                && descriptor_features.descriptor_binding_partially_bound == vk::TRUE
+                && descriptor_features.descriptor_binding_variable_descriptor_count == vk::TRUE
+                && descriptor_features.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+                && descriptor_features.shader_storage_image_array_non_uniform_indexing == vk::TRUE
+                && descriptor_features.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE
+                && descriptor_features.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
+                && descriptor_features.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+                && descriptor_features.descriptor_binding_storage_image_update_after_bind == vk::TRUE
+                && descriptor_features.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE
+                && descriptor_features.descriptor_binding_uniform_buffer_update_after_bind == vk::TRUE;
+
+            if !descriptor_indexing_supported {
+                continue;
+            }
+
             let queue_props = unsafe {
                 instance.get_physical_device_queue_family_properties(
                     physical_device,
@@ -297,11 +327,54 @@ impl VkHost {
                 })
                 .collect();
 
+        // Native bindless descriptor heaps require Vulkan descriptor indexing.
+        let mut supported_descriptor_indexing =
+            vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        let mut supported_features = vk::PhysicalDeviceFeatures2::default();
+        let _ = supported_features.push_next(&mut supported_descriptor_indexing);
+
+        unsafe {
+            instance.get_physical_device_features2(
+                physical_device,
+                &mut supported_features,
+            );
+        }
+
+        if supported_descriptor_indexing.runtime_descriptor_array != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_partially_bound != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_variable_descriptor_count != vk::TRUE
+            || supported_descriptor_indexing.shader_sampled_image_array_non_uniform_indexing != vk::TRUE
+            || supported_descriptor_indexing.shader_storage_image_array_non_uniform_indexing != vk::TRUE
+            || supported_descriptor_indexing.shader_storage_buffer_array_non_uniform_indexing != vk::TRUE
+            || supported_descriptor_indexing.shader_uniform_buffer_array_non_uniform_indexing != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_sampled_image_update_after_bind != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_storage_image_update_after_bind != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_storage_buffer_update_after_bind != vk::TRUE
+            || supported_descriptor_indexing.descriptor_binding_uniform_buffer_update_after_bind != vk::TRUE
+        {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+
+        let mut enabled_descriptor_indexing =
+            vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        enabled_descriptor_indexing.runtime_descriptor_array = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_partially_bound = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_variable_descriptor_count = vk::TRUE;
+        enabled_descriptor_indexing.shader_sampled_image_array_non_uniform_indexing = vk::TRUE;
+        enabled_descriptor_indexing.shader_storage_image_array_non_uniform_indexing = vk::TRUE;
+        enabled_descriptor_indexing.shader_storage_buffer_array_non_uniform_indexing = vk::TRUE;
+        enabled_descriptor_indexing.shader_uniform_buffer_array_non_uniform_indexing = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_sampled_image_update_after_bind = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_storage_image_update_after_bind = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
+        enabled_descriptor_indexing.descriptor_binding_uniform_buffer_update_after_bind = vk::TRUE;
+
         let device_extensions = [swapchain::NAME.as_ptr()];
 
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
             .enabled_extension_names(&device_extensions);
+        let _ = device_create_info.push_next(&mut enabled_descriptor_indexing);
 
         let device = unsafe {
             instance.create_device(
