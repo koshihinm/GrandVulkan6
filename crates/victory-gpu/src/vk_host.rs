@@ -406,6 +406,24 @@ impl VkHost {
             .map(|s| s.handle)
             .unwrap_or(vk::SwapchainKHR::null());
 
+        let queue_family_indices = [self.queues.graphics, self.queues.present];
+        let (sharing_mode, queue_families) =
+            if self.queues.graphics != self.queues.present {
+                (vk::SharingMode::CONCURRENT, &queue_family_indices[..])
+            } else {
+                (vk::SharingMode::EXCLUSIVE, &[][..])
+            };
+
+        let composite_alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+        ]
+        .into_iter()
+        .find(|mode| caps.supported_composite_alpha.contains(*mode))
+        .ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
+
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surf)
             .min_image_count(min_image_count)
@@ -414,9 +432,10 @@ impl VkHost {
             .image_extent(extent)
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .image_sharing_mode(sharing_mode)
+            .queue_family_indices(queue_families)
             .pre_transform(caps.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .composite_alpha(composite_alpha)
             .present_mode(vk::PresentModeKHR::FIFO)
             .clipped(true)
             .old_swapchain(old_swapchain);
