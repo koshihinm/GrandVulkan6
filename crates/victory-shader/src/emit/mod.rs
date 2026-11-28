@@ -97,6 +97,7 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+pub mod spirv;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
