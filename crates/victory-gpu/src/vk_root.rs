@@ -40,6 +40,20 @@ pub const STAGE_MESH: u32 = 0x80;
 /// Every stage a root signature can name.
 pub const STAGE_ALL: u32 = 0xff;
 
+/// `stages` without the task and mesh bits unless the device has mesh
+/// shaders (`VK_EXT_mesh_shader`): naming them in a layout otherwise is
+/// invalid. A mask that ends up empty (a table only mesh stages can see)
+/// becomes every stage left, so it is never an invalid empty mask.
+pub fn mask_stages(stages: u32, mesh_shaders: bool) -> u32 {
+    if mesh_shaders {
+        return stages;
+    }
+    match stages & !(STAGE_TASK | STAGE_MESH) {
+        0 => STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE,
+        masked => masked,
+    }
+}
+
 /// `D3D12_DESCRIPTOR_RANGE`'s "unbounded" descriptor count.
 pub const UNBOUNDED: u32 = u32::MAX;
 
@@ -579,6 +593,17 @@ mod tests {
         .unwrap();
         assert_eq!(p.push.unwrap().size, 256);
         assert!(!p.fits_push_limit(128));
+    }
+
+    #[test]
+    fn mask_stages_drops_mesh_bits_without_the_extension() {
+        assert_eq!(mask_stages(STAGE_ALL, true), STAGE_ALL);
+        assert_eq!(mask_stages(STAGE_ALL, false), 0x3f);
+        assert_eq!(mask_stages(STAGE_FRAGMENT, false), STAGE_FRAGMENT);
+        assert_eq!(
+            mask_stages(STAGE_MESH, false),
+            STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE
+        );
     }
 
     #[test]
