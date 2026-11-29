@@ -132,6 +132,8 @@ pub use watch::{
 pub mod vk_host;
 #[cfg(feature = "vulkan-backend")]
 pub mod vk_layout;
+#[cfg(feature = "vulkan-backend")]
+pub mod vk_pipeline;
 
 /// Root signature to Vulkan binding layout planning (pure data, no Vulkan calls).
 pub mod vk_root;

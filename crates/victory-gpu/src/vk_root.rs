@@ -380,6 +380,132 @@ pub fn plan(params: &[Param]) -> Result<Plan, PlanError> {
     Ok(Plan { sets, push, slots })
 }
 
+/// What a translated shader asks of the host root signature
+/// (`victory_shader::emit::HostShader`'s fields of the same names).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostRootInput<'a> {
+    /// `user_data_dwords()`: root constants at `b0` in the user-data space.
+    pub user_data_dwords: u32,
+    pub root_cbvs: &'a [u8],
+    pub root_srvs: &'a [u8],
+    pub root_uavs: &'a [u8],
+}
+
+/// A shader binding and the root parameter that carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootBinding {
+    pub class: RangeKind,
+    pub space: u32,
+    pub register: u32,
+    /// Index into the parameters [`host_root`] returned.
+    pub param: usize,
+}
+
+/// The root parameters of the host root signature a translated shader
+/// defines, in the order `pipeline/host.rs` declares them for D3D12: the
+/// user data (root constants), then the root CBVs, root SRVs and root UAVs,
+/// each at its slot's register in `root_space`.
+///
+/// shortcut: a root SRV or UAV is always a root descriptor here. D3D12 may
+/// make it a one-view table instead (`bounded_root_srvs`) so the view's size
+/// bounds the access; Vulkan bounds a buffer binding by its range anyway.
+pub fn host_root(
+    input: &HostRootInput<'_>,
+    user_data_space: u32,
+    root_space: u32,
+    visibility: Visibility,
+) -> (Vec<Param>, Vec<RootBinding>) {
+    let mut params = Vec::new();
+    let mut bindings = Vec::new();
+    if input.user_data_dwords > 0 {
+        bindings.push(RootBinding {
+            class: RangeKind::Cbv,
+            space: user_data_space,
+            register: 0,
+            param: params.len(),
+        });
+        params.push(Param {
+            kind: ParamKind::Constants {
+                register: 0,
+                space: user_data_space,
+                dwords: input.user_data_dwords,
+            },
+            visibility,
+        });
+    }
+    let groups: [(RangeKind, &[u8]); 3] = [
+        (RangeKind::Cbv, input.root_cbvs),
+        (RangeKind::Srv, input.root_srvs),
+        (RangeKind::Uav, input.root_uavs),
+    ];
+    for (class, slots) in groups {
+        for &slot in slots {
+            let register = u32::from(slot);
+            bindings.push(RootBinding {
+                class,
+                space: root_space,
+                register,
+                param: params.len(),
+            });
+            let kind = match class {
+                RangeKind::Cbv => ParamKind::Cbv {
+                    register,
+                    space: root_space,
+                },
+                RangeKind::Srv => ParamKind::Srv {
+                    register,
+                    space: root_space,
+                },
+                _ => ParamKind::Uav {
+                    register,
+                    space: root_space,
+                },
+            };
+            params.push(Param { kind, visibility });
+        }
+    }
+    (params, bindings)
+}
+
+/// Where a binding ends up in Vulkan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Descriptor { set: u32, binding: u32 },
+    Push { offset_in_words: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapped {
+    pub class: RangeKind,
+    pub space: u32,
+    pub register: u32,
+    pub place: Place,
+}
+
+/// Places each of `bindings` using the [`Plan`] made from the same
+/// parameters. A binding whose parameter is a whole table has no single
+/// place and is left out.
+pub fn map_bindings(plan: &Plan, bindings: &[RootBinding]) -> Vec<Mapped> {
+    bindings
+        .iter()
+        .filter_map(|b| {
+            let place = match *plan.slots.get(b.param)? {
+                Slot::PushConstants { offset, .. } => Place::Push {
+                    offset_in_words: offset / 4,
+                },
+                Slot::RootDescriptor { set, binding } => Place::Descriptor { set, binding },
+                Slot::Table { .. } => return None,
+            };
+            Some(Mapped {
+                class: b.class,
+                space: b.space,
+                register: b.register,
+                place,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +719,89 @@ mod tests {
         .unwrap();
         assert_eq!(p.push.unwrap().size, 256);
         assert!(!p.fits_push_limit(128));
+    }
+
+    #[test]
+    fn host_root_follows_the_d3d12_declaration_order() {
+        let input = HostRootInput {
+            user_data_dwords: 8,
+            root_cbvs: &[2, 4],
+            root_srvs: &[255],
+            root_uavs: &[1],
+        };
+        let (params, bindings) = host_root(&input, 0, 1, Visibility::All);
+        assert_eq!(params.len(), 5);
+        assert_eq!(
+            params[0].kind,
+            ParamKind::Constants {
+                register: 0,
+                space: 0,
+                dwords: 8
+            }
+        );
+        assert_eq!(params[1].kind, ParamKind::Cbv { register: 2, space: 1 });
+        assert_eq!(params[2].kind, ParamKind::Cbv { register: 4, space: 1 });
+        assert_eq!(params[3].kind, ParamKind::Srv { register: 255, space: 1 });
+        assert_eq!(params[4].kind, ParamKind::Uav { register: 1, space: 1 });
+        assert_eq!(bindings.len(), 5);
+        assert_eq!(bindings[0].space, 0);
+        assert_eq!(bindings[3].class, RangeKind::Srv);
+        assert_eq!(bindings[4].param, 4);
+    }
+
+    #[test]
+    fn host_root_without_user_data_starts_at_the_descriptors() {
+        let input = HostRootInput {
+            root_cbvs: &[0],
+            ..Default::default()
+        };
+        let (params, bindings) = host_root(&input, 0, 1, Visibility::All);
+        assert_eq!(params.len(), 1);
+        assert_eq!(bindings[0].param, 0);
+        assert_eq!(bindings[0].class, RangeKind::Cbv);
+    }
+
+    #[test]
+    fn bindings_map_to_push_offsets_and_set_zero_descriptors() {
+        let input = HostRootInput {
+            user_data_dwords: 4,
+            root_cbvs: &[3],
+            root_srvs: &[5],
+            root_uavs: &[6],
+        };
+        let (params, bindings) = host_root(&input, 0, 1, Visibility::All);
+        let plan = plan(&params).unwrap();
+        let mapped = map_bindings(&plan, &bindings);
+        assert_eq!(mapped.len(), 4);
+        assert_eq!(
+            mapped[0],
+            Mapped {
+                class: RangeKind::Cbv,
+                space: 0,
+                register: 0,
+                place: Place::Push { offset_in_words: 0 }
+            }
+        );
+        assert_eq!(mapped[1].place, Place::Descriptor { set: 0, binding: 0 });
+        assert_eq!(mapped[2].place, Place::Descriptor { set: 0, binding: 1 });
+        assert_eq!(mapped[3].place, Place::Descriptor { set: 0, binding: 2 });
+        assert_eq!(plan.push.unwrap().size, 16);
+    }
+
+    #[test]
+    fn a_table_binding_has_no_single_place() {
+        let plan = plan(&[param(
+            ParamKind::Table(vec![range(RangeKind::Srv, 1, 0)]),
+            Visibility::All,
+        )])
+        .unwrap();
+        let binding = RootBinding {
+            class: RangeKind::Srv,
+            space: 1,
+            register: 0,
+            param: 0,
+        };
+        assert!(map_bindings(&plan, &[binding]).is_empty());
     }
 
     #[test]
