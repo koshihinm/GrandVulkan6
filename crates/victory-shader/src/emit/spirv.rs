@@ -303,7 +303,8 @@ unsafe extern "C" fn cbv_remap(
 }
 
 type SrvRemapCb = unsafe extern "C" fn(*mut c_void, *const D3dBinding, *mut SrvVulkanBinding) -> u8;
-type SamplerRemapCb = unsafe extern "C" fn(*mut c_void, *const D3dBinding, *mut VulkanBinding) -> u8;
+type SamplerRemapCb =
+    unsafe extern "C" fn(*mut c_void, *const D3dBinding, *mut VulkanBinding) -> u8;
 type UavRemapCb =
     unsafe extern "C" fn(*mut c_void, *const UavD3dBinding, *mut UavVulkanBinding) -> u8;
 type CbvRemapCb = unsafe extern "C" fn(*mut c_void, *const D3dBinding, *mut CbvVulkanBinding) -> u8;
@@ -740,7 +741,11 @@ mod tests {
         };
         assert_eq!(unsafe { srv_remap(user, &d3d(1, 5, 11), &mut srv) }, 1);
         assert_eq!(
-            (srv.buffer.set, srv.buffer.binding, srv.buffer.descriptor_type),
+            (
+                srv.buffer.set,
+                srv.buffer.binding,
+                srv.buffer.descriptor_type
+            ),
             (0, 2, DESC_SSBO)
         );
         assert_eq!(srv.offset.set, u32::MAX);
@@ -769,6 +774,9 @@ mod tests {
         assert_eq!(unsafe { srv_remap(user, &d3d(1, 99, 11), &mut srv) }, 0);
         assert_eq!(unsafe { cbv_remap(user, &d3d(2, 3, 13), &mut cbv) }, 0);
         let mut sampler = zeroed_vulkan();
-        assert_eq!(unsafe { sampler_remap(user, &d3d(0, 0, 14), &mut sampler) }, 0);
+        assert_eq!(
+            unsafe { sampler_remap(user, &d3d(0, 0, 14), &mut sampler) },
+            0
+        );
     }
 }

@@ -243,11 +243,17 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge { dwords } => {
-                write!(f, "root signature uses {dwords} DWORDs, over {MAX_ROOT_DWORDS}")
+                write!(
+                    f,
+                    "root signature uses {dwords} DWORDs, over {MAX_ROOT_DWORDS}"
+                )
             }
             Self::EmptyTable { param } => write!(f, "root parameter {param}: empty table"),
             Self::EmptyRange { param, range } => {
-                write!(f, "root parameter {param}: range {range} has no descriptors")
+                write!(
+                    f,
+                    "root parameter {param}: range {range} has no descriptors"
+                )
             }
             Self::NoConstants { param } => {
                 write!(f, "root parameter {param}: constants of zero DWORDs")
@@ -257,7 +263,10 @@ impl fmt::Display for PlanError {
                 "root parameter {param}: unbounded range {range} is not the last of its table"
             ),
             Self::MixedSamplers { param } => {
-                write!(f, "root parameter {param}: sampler range mixed with other kinds")
+                write!(
+                    f,
+                    "root parameter {param}: sampler range mixed with other kinds"
+                )
             }
         }
     }
@@ -582,9 +591,27 @@ mod tests {
     #[test]
     fn root_descriptors_fill_set_zero_in_order() {
         let p = plan(&[
-            param(ParamKind::Cbv { register: 3, space: 1 }, Visibility::All),
-            param(ParamKind::Srv { register: 0, space: 0 }, Visibility::Pixel),
-            param(ParamKind::Uav { register: 2, space: 0 }, Visibility::All),
+            param(
+                ParamKind::Cbv {
+                    register: 3,
+                    space: 1,
+                },
+                Visibility::All,
+            ),
+            param(
+                ParamKind::Srv {
+                    register: 0,
+                    space: 0,
+                },
+                Visibility::Pixel,
+            ),
+            param(
+                ParamKind::Uav {
+                    register: 2,
+                    space: 0,
+                },
+                Visibility::All,
+            ),
         ])
         .unwrap();
         let kinds: Vec<_> = p.sets[0].bindings.iter().map(|b| b.kind).collect();
@@ -612,7 +639,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(p.sets.len(), 3);
-        assert_eq!(p.slots, vec![Slot::Table { set: 1 }, Slot::Table { set: 2 }]);
+        assert_eq!(
+            p.slots,
+            vec![Slot::Table { set: 1 }, Slot::Table { set: 2 }]
+        );
         assert_eq!(p.sets[1].bindings.len(), 2);
         assert_eq!(p.sets[1].bindings[1].binding, 1);
         assert_eq!(p.sets[1].bindings[1].count, 8);
@@ -700,7 +730,13 @@ mod tests {
                 },
                 Visibility::All,
             ),
-            param(ParamKind::Cbv { register: 0, space: 0 }, Visibility::All),
+            param(
+                ParamKind::Cbv {
+                    register: 0,
+                    space: 0,
+                },
+                Visibility::All,
+            ),
         ])
         .unwrap_err();
         assert_eq!(e, PlanError::TooLarge { dwords: 65 });
@@ -739,10 +775,34 @@ mod tests {
                 dwords: 8
             }
         );
-        assert_eq!(params[1].kind, ParamKind::Cbv { register: 2, space: 1 });
-        assert_eq!(params[2].kind, ParamKind::Cbv { register: 4, space: 1 });
-        assert_eq!(params[3].kind, ParamKind::Srv { register: 255, space: 1 });
-        assert_eq!(params[4].kind, ParamKind::Uav { register: 1, space: 1 });
+        assert_eq!(
+            params[1].kind,
+            ParamKind::Cbv {
+                register: 2,
+                space: 1
+            }
+        );
+        assert_eq!(
+            params[2].kind,
+            ParamKind::Cbv {
+                register: 4,
+                space: 1
+            }
+        );
+        assert_eq!(
+            params[3].kind,
+            ParamKind::Srv {
+                register: 255,
+                space: 1
+            }
+        );
+        assert_eq!(
+            params[4].kind,
+            ParamKind::Uav {
+                register: 1,
+                space: 1
+            }
+        );
         assert_eq!(bindings.len(), 5);
         assert_eq!(bindings[0].space, 0);
         assert_eq!(bindings[3].class, RangeKind::Srv);

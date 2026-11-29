@@ -34,9 +34,7 @@ use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
 use crate::vk_host::VkHost;
 use crate::vk_layout::{DEFAULT_MAX_UNBOUNDED, LayoutError, PlanLayout};
-use crate::vk_root::{
-    self, HostRootInput, Mapped, Place, Plan, PlanError, RangeKind, Visibility,
-};
+use crate::vk_root::{self, HostRootInput, Mapped, Place, Plan, PlanError, RangeKind, Visibility};
 
 /// The binding map `dxil-spirv` takes, from the places `vk_root` chose.
 pub fn binding_map(mapped: &[Mapped]) -> spirv::BindingMap {
@@ -53,7 +51,9 @@ pub fn binding_map(mapped: &[Mapped]) -> spirv::BindingMap {
                 space: m.space,
                 register: m.register,
                 target: match m.place {
-                    Place::Descriptor { set, binding } => spirv::Target::Descriptor { set, binding },
+                    Place::Descriptor { set, binding } => {
+                        spirv::Target::Descriptor { set, binding }
+                    }
                     Place::Push { offset_in_words } => spirv::Target::Push { offset_in_words },
                 },
             })
@@ -220,8 +220,11 @@ impl VkHost {
     ) {
         // SAFETY: as the function's contract says.
         unsafe {
-            self.device
-                .cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
+            self.device.cmd_bind_pipeline(
+                commands,
+                vk::PipelineBindPoint::COMPUTE,
+                compute.pipeline,
+            );
             if !sets.is_empty() {
                 self.device.cmd_bind_descriptor_sets(
                     commands,
@@ -235,7 +238,8 @@ impl VkHost {
             if let Some(range) = compute.layout.push {
                 let words = user_data.len().min((range.size / 4) as usize);
                 if words > 0 {
-                    let bytes = std::slice::from_raw_parts(user_data.as_ptr().cast::<u8>(), words * 4);
+                    let bytes =
+                        std::slice::from_raw_parts(user_data.as_ptr().cast::<u8>(), words * 4);
                     self.device.cmd_push_constants(
                         commands,
                         compute.layout.pipeline_layout,

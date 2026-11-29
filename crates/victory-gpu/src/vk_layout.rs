@@ -33,7 +33,10 @@ pub enum LayoutError {
     Vulkan(vk::Result),
     /// The plan's push-constant range is over the device's limit; the
     /// caller must keep the root constants in a buffer instead.
-    PushTooLarge { size: u32, max: u32 },
+    PushTooLarge {
+        size: u32,
+        max: u32,
+    },
 }
 
 impl fmt::Display for LayoutError {
