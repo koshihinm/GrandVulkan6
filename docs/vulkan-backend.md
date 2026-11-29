@@ -81,3 +81,7 @@ the allocator (staged upload, readback, 500 small buffers), a compute dispatch t
 are read back and checked. On a machine with no Vulkan device the tests print and pass.
 
     cargo test -p victory-gpu --features vulkan-backend --test vk_headless -- --nocapture
+
+`vk_resource` maps D3D12 formats, resource descriptions and resource states to Vulkan
+(image/buffer create info, layout + stage + access, barriers). Pure and unit-tested.
+Not mapped yet: multisampling, tiled/reserved resources, sampler feedback.

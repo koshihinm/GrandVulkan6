@@ -138,6 +138,8 @@ pub mod vk_layout;
 pub mod vk_memory;
 #[cfg(feature = "vulkan-backend")]
 pub mod vk_pipeline;
+#[cfg(feature = "vulkan-backend")]
+pub mod vk_resource;
 
 /// Root signature to Vulkan binding layout planning (pure data, no Vulkan calls).
 pub mod vk_root;
