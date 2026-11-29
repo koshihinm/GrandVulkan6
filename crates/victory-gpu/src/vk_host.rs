@@ -452,8 +452,11 @@ impl VkHost {
             // Reject GPUs that cannot support the bindless descriptor model.
             let mut descriptor_features =
                 vk::PhysicalDeviceDescriptorIndexingFeatures::default();
-            let mut features = vk::PhysicalDeviceFeatures2::default();
-            let _ = features.push_next(&mut descriptor_features);
+            // `push_next` takes the builder by value and returns it: the
+            // result has to be kept, or the chain is never attached (the
+            // builders are `Copy`, so a discarded result compiles).
+            let mut features =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_features);
 
             unsafe {
                 instance.get_physical_device_features2(
@@ -595,8 +598,8 @@ impl VkHost {
 
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
-            .enabled_extension_names(&device_extensions);
-        let _ = device_create_info.push_next(&mut enabled_descriptor_indexing);
+            .enabled_extension_names(&device_extensions)
+            .push_next(&mut enabled_descriptor_indexing);
 
         let device = unsafe {
             instance.create_device(
