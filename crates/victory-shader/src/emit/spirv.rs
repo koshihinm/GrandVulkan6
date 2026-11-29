@@ -512,6 +512,15 @@ mod tests {
     /// A module that is only a valid header.
     static MODULE: [u32; 5] = [SPIRV_MAGIC, 0x0001_0500, 0, 1, 0];
 
+    /// The mock's switches and counters are process-wide: a test that drives
+    /// [`mock`] holds this for its whole length, or two tests racing each
+    /// other's `LIVE` and `FAIL_AT` fail at random.
+    static MOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_mock() -> std::sync::MutexGuard<'static, ()> {
+        MOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     static LIVE: AtomicU32 = AtomicU32::new(0);
     static ENTRY_SEEN: AtomicU32 = AtomicU32::new(0);
     static FAIL_AT: AtomicU32 = AtomicU32::new(0);
@@ -592,9 +601,9 @@ mod tests {
         }
     }
 
-    // One test, because the mock's switches are process-wide.
     #[test]
     fn convert_drives_the_library_and_frees_what_it_made() {
+        let _mock = lock_mock();
         let api = mock();
         FAIL_AT.store(0, SeqCst);
         BAD_MAGIC.store(0, SeqCst);
@@ -701,6 +710,7 @@ mod tests {
 
     #[test]
     fn convert_with_a_map_installs_the_four_remappers() {
+        let _mock = lock_mock();
         let api = mock();
         FAIL_AT.store(0, SeqCst);
         BAD_MAGIC.store(0, SeqCst);
