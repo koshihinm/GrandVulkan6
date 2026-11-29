@@ -26,6 +26,7 @@ cargo test -p victory-gpu vk_root
 | `victory-gpu/src/vk_root.rs` | pure data: a root signature (or a translated shader's host root signature) to a plan of descriptor sets, one push-constant range and a place for each binding |
 | `victory-gpu/src/vk_layout.rs` | that plan as `VkDescriptorSetLayout`s and a `VkPipelineLayout` (unbounded ranges are variable-count, partially bound, update-after-bind) |
 | `victory-shader/src/emit/spirv.rs` | a translated shader's DXIL to SPIR-V through `dxil-spirv`, loaded at run time; bindings placed by a `BindingMap` |
+| `victory-gpu/src/vk_memory.rs` | device memory in 64 MiB blocks with a free list (Vulkan only guarantees 4096 allocations), buffers and images on top, mapped upload/readback buffers, a staging upload |
 | `victory-gpu/src/vk_pipeline.rs` | a translated compute shader to a Vulkan compute pipeline, and recording a dispatch |
 
 The chain for one compute shader: host root signature (user data constants,
@@ -35,6 +36,19 @@ plan -> SPIR-V with the bindings that plan says -> layouts -> pipeline.
 `dxil-spirv` (<https://github.com/HansKristian-Work/dxil-spirv>) is not built
 here. Put its C API library (`dxil-spirv-c-shared.dll`) where `LoadLibrary`
 finds it, or name it in `VICTORY_DXIL_SPIRV`.
+
+## Roadmap
+
+The goal is Vulkan only (no D3D12 host, and so no FidelityFX frame generation,
+which is DX12). In order:
+
+1. Memory and resources: `vk_memory` (done), then buffers and images the way
+   `resource.rs` / `texture.rs` make them for D3D12, format and state mapping.
+2. Descriptors: the view heap and tables as bindless Vulkan sets.
+3. Compute: real translated shaders dispatched end to end (`vk_pipeline`).
+4. Graphics: dynamic rendering + synchronization2, vertex/pixel pipelines,
+   stage-IO remapping, draws, indirect draws.
+5. Barriers, fences, presentation of the title's frame; then remove D3D12.
 
 ## Not done
 
