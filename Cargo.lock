@@ -692,17 +692,11 @@ dependencies = [
 name = "victory-gpu"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "ash",
  "blake3",
- "tempfile",
  "tracing",
  "victory-formats",
- "victory-pipeline",
- "victory-shader",
- "windows",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -760,8 +754,6 @@ name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "thiserror",
- "windows",
- "windows-sys",
  "zlib-rs",
 ]
 

@@ -15,15 +15,16 @@
                                          victory-hle ── host Windows (shared APIs)
                                             │ D3D12.X
                                             ▼
-                                         victory-gpu ─► host D3D12
+                                         victory-gpu ─► host Vulkan
                                             │ shaders at pipeline creation
                                             ▼
                                          victory-shader ◄─► cache_dir
 ```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+The host side is Vulkan only (`victory-gpu`'s `vk` module): the device, its
+queue and the swap chain the title's presents are shown through. Drawing
+waits for the shader translator's SPIR-V back end: the title's draws,
+dispatches and copies are taken and counted, not run.
 
 ## Crates
 
@@ -33,7 +34,7 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
+| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host Vulkan (`vk.rs`) |
 | `victory-shader` | Xbox shader containers → host shaders |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
@@ -97,3 +98,6 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+The back end (`victory_shader::emit`) writes DXIL, which Vulkan does not
+take: it is the reference for the SPIR-V back end that replaces it.

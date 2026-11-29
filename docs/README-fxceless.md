@@ -1,6 +1,9 @@
 > This is the README of fxceless/victory-fork as this fork had it, kept for its
 > description of upstream, the commands and the debugging switches. What it says of
 > speed and state is of that fork and another PC; this fork: [README](../README.md).
+> This tree's host graphics API is Vulkan: what it says of Direct3D 12 (the
+> `VICTORY_D3D12_*` switches, the DXIL validator, `translate --cache`) no
+> longer applies.
 
 # VIctory fork (work in progress)
 

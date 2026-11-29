@@ -137,6 +137,8 @@ pub extern "system" fn create(
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
     tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
+    // The host device is made with the title's: its log says what card runs it.
+    let _ = crate::vk::host();
     if version != CHECKED_VERSION {
         tracing::warn!(
             version = format_args!("{version:#x}"),
@@ -213,19 +215,6 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
 }
 
 fn user_space() -> (u64, u64) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-        // SAFETY: plain data, filled in by the call.
-        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer.
-        unsafe { GetSystemInfo(&mut info) };
-        (
-            info.lpMinimumApplicationAddress as u64,
-            info.lpMaximumApplicationAddress as u64,
-        )
-    }
-    #[cfg(not(windows))]
     (0x1_0000, 0x7fff_fffe_ffff)
 }
 
@@ -374,17 +363,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     }
     if calls <= 4 || calls.is_power_of_two() {        // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
         let first = description
@@ -399,108 +377,22 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
         // Who asks: the title's own code, or one of its DLLs' (the FidelityFX
         // upscaler's, on Series S, whose pipelines these would be).
-        #[cfg(windows)]
-        if calls <= 2 {
-            let mut addresses = [std::ptr::null_mut::<std::ffi::c_void>(); 10];
-            // SAFETY: the system fills the array up to its length.
-            let frames = unsafe {
-                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
-                    0,
-                    addresses.len() as u32,
-                    addresses.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
-            } as usize;
-            let addresses: Vec<String> = addresses[..frames.min(addresses.len())]
-                .iter()
-                .map(|a| format!("{:#x}", *a as usize))
-                .collect();
-            // The module the innermost frame lies in, by name.
-            #[cfg(windows)]
-            let module = {
-                use windows_sys::Win32::System::LibraryLoader::{
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    GetModuleFileNameW, GetModuleHandleExW,
-                };
-                let address = addresses.first().and_then(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-                let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
-                let name = if address != 0
-                    // SAFETY: an address inside the process.
-                    && unsafe {
-                        GetModuleHandleExW(
-                            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            address as *const u16,
-                            &mut handle,
-                        )
-                    } != 0
-                {
-                    let mut buffer = [0u16; 260];
-                    // SAFETY: a module handle the call above filled.
-                    let n = unsafe { GetModuleFileNameW(handle, buffer.as_mut_ptr(), buffer.len() as u32) };
-                    String::from_utf16_lossy(&buffer[..n as usize])
-                } else {
-                    String::from("?")
-                };
-                name
-            };
-            tracing::warn!(
-                slot = format_args!("{SLOT:#x}"),
-                calls,
-                frames = ?addresses,
-                module = ?module,
-                "who asks for a console pipeline method"
-            );
-        }
         // `VICTORY_PIPELINE_DUMP=<dir>`: the description and what each of its
         // words points at, so that the two console-only methods can be worked
         // out from the title's own bytes (the words seen so far look like a
         // pointer and then (address, length) pairs over title memory, 0x1c,
         // 0x14 and 0x118 bytes long, with one 16-hex value).
-        #[cfg(windows)]
-        if let Some(dir) = std::env::var_os("VICTORY_PIPELINE_DUMP") {
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let mut text = format!("slot {SLOT:#x} call {calls}\ndescription {description:x?}\n");
-            if let Some(words) = &description {
-                // The words are a pointer and then (address, length) pairs over
-                // title memory: the lengths are the fields that follow an
-                // address and are small. Each block is written whole (up to
-                // 4 MiB) beside the text, so that the translator can be asked
-                // what the bytes are.
-                for n in 0..words.len().saturating_sub(1) {
-                    let at = words[n];
-                    let len = words[n + 1];
-                    if at < 0x10000 || len == 0 || len > 4 << 20 {
-                        continue;
-                    }
-                    let len = usize::try_from(len).unwrap_or(0);
-                    let mut block = vec![0u8; len];
-                    if crate::host::read_into(at as usize as *const u8, &mut block) {
-                        text.push_str(&format!("\nword {n} at {at:#x}, {len} bytes\n"));
-                        for row in block.chunks(32).take(16) {
-                            text.push_str(&row.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
-                            text.push('\n');
-                        }
-                        let path = dir.join(format!("slot-{SLOT:x}-{calls}-w{n}-{at:x}-{len}.bin"));
-                        let _ = std::fs::write(path, &block);
-                    }
-                }
-            }
-            let _ = std::fs::write(dir.join(format!("slot-{SLOT:x}-{calls}.txt")), text);
-        }
     }
     E_NOTIMPL
 }
 
 /// The host device's state: the console's device is removed when the host's is
-/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
+/// lost (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
-    if let Some(host) = crate::host::host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
-        }
+    /// `DXGI_ERROR_DEVICE_REMOVED`.
+    const REMOVED: HRESULT = 0x887A_0005_u32 as HRESULT;
+    if crate::vk::host().is_some_and(|host| host.lost()) {
+        return REMOVED;
     }
     S_OK
 }
@@ -637,24 +529,6 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
     }
 
-    /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
-    #[cfg(windows)]
-    #[test]
-    fn the_hosts_children_hand_out_newer_device_levels() {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FENCE_FLAG_NONE, ID3D12Device5, ID3D12Fence,
-        };
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        // SAFETY: plain calls on the host device and its fence.
-        unsafe {
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut device: Option<ID3D12Device5> = None;
-            assert!(fence.GetDevice(&mut device).is_ok());
-            assert!(device.is_some());
-        }
-    }
 
     #[test]
     fn virtual_memory_configuration_reports_user_space() {

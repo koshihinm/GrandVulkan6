@@ -1,3 +1,7 @@
+> Written for the Direct3D 12 back end, which this tree no longer has (its
+> host is Vulkan). What it says of the title's ray tracing holds; the files
+> and switches it names of `victory-gpu` are in the history before the move.
+
 # Ray tracing in this fork: what the title does and what has been built
 
 Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their

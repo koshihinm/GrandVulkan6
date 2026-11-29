@@ -53,12 +53,6 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    // The host's FidelityFX, when the user names a folder that holds one
-    // (`VICTORY_FIDELITYFX_DIR`, the SDK's `Kits/FidelityFX/signedbin`): the
-    // console upscaler's five functions are then served by the PC build
-    // (`crates/victory-hle/src/modules/fidelityfx.rs`).
-    let fidelityfx = std::env::var_os("VICTORY_FIDELITYFX_DIR").map(std::path::PathBuf::from);
-    victory_hle::modules::fidelityfx::use_host_dir(fidelityfx.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -68,7 +62,6 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -224,7 +217,7 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
-    victory_loader::profile_on_schedule(victory_hle::frame_phase);
+    victory_loader::profile_on_schedule(|| 0);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
