@@ -680,6 +680,75 @@ impl VkHost {
         Ok(commands)
     }
 
+    /// Submit a finished command context to the Vulkan graphics queue.
+    ///
+    /// The caller must ensure this context is not in use by another submission.
+    pub fn submit_command_context(
+        &mut self,
+        commands: &mut VkCommandContext,
+    ) -> Result<(), vk::Result> {
+        if commands.device.handle() != self.device.handle() {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+
+        unsafe {
+            commands.end()?;
+
+            let fence_info = vk::FenceCreateInfo::default();
+            let fence = self.device.create_fence(&fence_info, None)?;
+
+            let command_buffers = [commands.buffer];
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(&command_buffers);
+
+            if let Err(error) = self.device.queue_submit(
+                self.graphics_queue,
+                &[submit],
+                fence,
+            ) {
+                self.device.destroy_fence(fence, None);
+                return Err(error);
+            }
+
+            let result = self.device.wait_for_fences(
+                &[fence],
+                true,
+                u64::MAX,
+            );
+
+            self.device.destroy_fence(fence, None);
+            result
+        }
+    }
+    /// Submit a batch of finished command buffers on the native Vulkan graphics queue.
+    /// The buffers must belong to this VkHost device and must be executable.
+    pub fn submit_command_buffers(
+        &self,
+        command_buffers: &[vk::CommandBuffer],
+    ) -> Result<(), vk::Result> {
+        if command_buffers.is_empty() {
+            return Ok(());
+        }
+
+        unsafe {
+            let fence_info = vk::FenceCreateInfo::default();
+            let fence = self.device.create_fence(&fence_info, None)?;
+            let submit = vk::SubmitInfo::default().command_buffers(command_buffers);
+
+            if let Err(error) = self.device.queue_submit(
+                self.graphics_queue,
+                &[submit],
+                fence,
+            ) {
+                self.device.destroy_fence(fence, None);
+                return Err(error);
+            }
+
+            let result = self.device.wait_for_fences(&[fence], true, u64::MAX);
+            self.device.destroy_fence(fence, None);
+            result
+        }
+    }
     /// Create and bind memory for a non-sparse Vulkan image.
     pub unsafe fn create_image_allocation(
         &self,

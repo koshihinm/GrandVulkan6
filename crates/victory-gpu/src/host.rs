@@ -1162,7 +1162,7 @@ pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     #[cfg(feature = "vulkan-backend")]
-    vulkan_commands: Option<Mutex<crate::vk_host::VkCommandContext>>,
+    vulkan_commands: Mutex<Option<crate::vk_host::VkCommandContext>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4151,7 +4151,7 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .and_then(|vk| match vk.create_command_context() {
-                    Ok(commands) => Some(Mutex::new(commands)),
+                    Ok(commands) => Some(commands),
                     Err(error) => {
                         tracing::warn!(error = ?error, "could not create Vulkan command context");
                         None
@@ -4188,7 +4188,7 @@ impl Host {
                 allocator,
                 list,
                 #[cfg(feature = "vulkan-backend")]
-                vulkan_commands,
+                vulkan_commands: Mutex::new(vulkan_commands),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -5622,6 +5622,48 @@ impl Host {
             }
             None => runs,
         };
+        #[cfg(feature = "vulkan-backend")]
+        if std::env::var("VICTORY_BACKEND").as_deref() == Ok("vulkan") {
+            let vk = self.vulkan.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(vk) = vk.as_ref() {
+                for list in runs {
+                    list.ensure_vulkan_commands(vk);
+                }
+
+                let mut command_contexts = Vec::with_capacity(runs.len());
+                for list in runs {
+                    command_contexts.push(
+                        list.vulkan_commands.lock().unwrap_or_else(|e| e.into_inner())
+                    );
+                }
+
+                let mut command_buffers = Vec::with_capacity(command_contexts.len());
+                for context in &mut command_contexts {
+                    if let Some(commands) = context.as_mut() {
+                        match unsafe { commands.end() } {
+                            Ok(()) => command_buffers.push(commands.buffer),
+                            Err(error) => tracing::warn!(
+                                error = ?error,
+                                "could not end Vulkan host command context"
+                            ),
+                        }
+                    }
+                }
+
+                if let Err(error) = vk.submit_command_buffers(&command_buffers) {
+                    tracing::warn!(
+                        error = ?error,
+                        count = command_buffers.len(),
+                        "Vulkan host command submission failed"
+                    );
+                } else if !command_buffers.is_empty() {
+                    tracing::trace!(
+                        count = command_buffers.len(),
+                        "submitted Vulkan host command contexts"
+                    );
+                }
+            }
+        }
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
         let behind = late && flying();
@@ -6409,6 +6451,20 @@ impl HostList {
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
+    #[cfg(feature = "vulkan-backend")]
+    fn ensure_vulkan_commands(&self, vk: &crate::vk_host::VkHost) {
+        let mut slot = self.vulkan_commands.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = match vk.create_command_context() {
+                Ok(commands) => Some(commands),
+                Err(error) => {
+                    tracing::warn!(error = ?error, "could not create late Vulkan command context");
+                    None
+                }
+            };
+        }
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -6445,12 +6501,14 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         #[cfg(feature = "vulkan-backend")]
-        if let Some(commands) = &self.vulkan_commands {
-            let mut commands = commands.lock().unwrap_or_else(|e| e.into_inner());
-            let reset = unsafe { commands.reset() };
-            let begun = reset.and_then(|()| unsafe { commands.begin() });
-            if let Err(e) = begun {
-                fail(format_args!("Vulkan command reset failed: {e:?}"));
+        {
+            let mut slot = self.vulkan_commands.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(commands) = slot.as_mut() {
+                let reset = unsafe { commands.reset() };
+                let begun = reset.and_then(|()| unsafe { commands.begin() });
+                if let Err(e) = begun {
+                    fail(format_args!("Vulkan command reset failed: {e:?}"));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
