@@ -70,3 +70,14 @@ which is DX12). In order:
   returns, or the chain is silently dropped (`let _ = x.push_next(..)` does
   nothing).
 - Tests that share the `spirv` mock library's counters must hold its lock.
+
+
+## Verified by execution (software Vulkan)
+
+`crates/victory-gpu/tests/vk_headless.rs` makes a device with no window and runs:
+the allocator (staged upload, readback, 500 small buffers), a compute dispatch through
+`vk_root` -> `vk_layout` -> set 0 root descriptors, and a triangle drawn with
+`vk_graphics` (dynamic rendering, synchronization2, dynamic viewport/scissor) whose pixels
+are read back and checked. On a machine with no Vulkan device the tests print and pass.
+
+    cargo test -p victory-gpu --features vulkan-backend --test vk_headless -- --nocapture

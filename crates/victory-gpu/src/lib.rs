@@ -131,6 +131,8 @@ pub use watch::{
 #[cfg(feature = "vulkan-backend")]
 pub mod vk_host;
 #[cfg(feature = "vulkan-backend")]
+pub mod vk_graphics;
+#[cfg(feature = "vulkan-backend")]
 pub mod vk_layout;
 #[cfg(feature = "vulkan-backend")]
 pub mod vk_memory;

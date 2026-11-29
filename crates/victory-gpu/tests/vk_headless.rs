@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ash::khr::{surface, win32_surface};
 use ash::{Entry, vk};
+use victory_gpu::vk_graphics::GraphicsDesc;
 use victory_gpu::vk_host::{QueueFamilies, VkHost};
 use victory_gpu::vk_layout::DEFAULT_MAX_UNBOUNDED;
 use victory_gpu::vk_memory::{Allocator, Location, VkBuffer};
@@ -18,7 +19,7 @@ use victory_gpu::vk_root::{self, Param, ParamKind, Visibility};
 /// A [`VkHost`] with no surface or swapchain, on the first device found.
 fn headless() -> Option<VkHost> {
     let entry = ENTRY()?;
-    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
     let info = vk::InstanceCreateInfo::default().application_info(&app);
     // SAFETY: plain creation with valid, live arguments.
     let instance = unsafe { entry.create_instance(&info, None).ok()? };
@@ -34,7 +35,12 @@ fn headless() -> Option<VkHost> {
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&priorities)];
-    let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+        .dynamic_rendering(true)
+        .synchronization2(true);
+    let info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .push_next(&mut f13);
     // SAFETY: as above.
     let device = unsafe { instance.create_device(physical_device, &info, None).ok()? };
     // SAFETY: the queue exists: family `family`, index 0.
@@ -338,5 +344,310 @@ fn compute_dispatch_through_the_layout_code() {
 
         device.destroy_pipeline(pipeline, None);
         device.destroy_descriptor_pool(pool, None);
+    }
+}
+
+/// Words of a SPIR-V 1.0 module from instruction pieces.
+fn spirv_inst(op: u32, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | op];
+    words.extend_from_slice(operands);
+    words
+}
+
+fn spirv_string(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// A vertex shader that draws one triangle covering the whole target,
+/// from the vertex index alone: (-1,-1), (3,-1), (-1,3).
+fn fullscreen_vertex() -> Vec<u32> {
+    let f = f32::to_bits;
+    // 1 void, 2 fn, 3 float, 4 uint, 5 vec4, 6 ptr Output vec4, 7 ptr Input
+    // uint, 8 position, 9 vertex index, 10 uint 1, 11 float 4, 12 float 1,
+    // 13 float 0, 14 main, 15 label, 16.. values.
+    let mut entry = vec![0, 14];
+    entry.extend(spirv_string("main"));
+    entry.extend([8, 9]);
+    let mut m = vec![0x0723_0203, 0x0001_0000, 0, 30, 0];
+    for part in [
+        spirv_inst(17, &[1]),
+        spirv_inst(14, &[0, 1]),
+        spirv_inst(15, &entry),
+        spirv_inst(71, &[8, 11, 0]),  // Position
+        spirv_inst(71, &[9, 11, 42]), // VertexIndex
+        spirv_inst(19, &[1]),
+        spirv_inst(33, &[2, 1]),
+        spirv_inst(22, &[3, 32]),
+        spirv_inst(21, &[4, 32, 0]),
+        spirv_inst(23, &[5, 3, 4]),
+        spirv_inst(32, &[6, 3, 5]),
+        spirv_inst(32, &[7, 1, 4]),
+        spirv_inst(59, &[6, 8, 3]),
+        spirv_inst(59, &[7, 9, 1]),
+        spirv_inst(43, &[4, 10, 1]),
+        spirv_inst(43, &[3, 11, f(4.0)]),
+        spirv_inst(43, &[3, 12, f(1.0)]),
+        spirv_inst(43, &[3, 13, f(0.0)]),
+        spirv_inst(54, &[1, 14, 0, 2]),
+        spirv_inst(248, &[15]),
+        spirv_inst(61, &[4, 16, 9]),       // i
+        spirv_inst(199, &[4, 17, 16, 10]), // i & 1
+        spirv_inst(194, &[4, 18, 16, 10]), // i >> 1
+        spirv_inst(112, &[3, 19, 17]),     // float
+        spirv_inst(112, &[3, 20, 18]),
+        spirv_inst(133, &[3, 21, 19, 11]), // * 4
+        spirv_inst(133, &[3, 22, 20, 11]),
+        spirv_inst(131, &[3, 23, 21, 12]), // - 1
+        spirv_inst(131, &[3, 24, 22, 12]),
+        spirv_inst(80, &[5, 25, 23, 24, 13, 12]),
+        spirv_inst(62, &[8, 25]),
+        spirv_inst(253, &[]),
+        spirv_inst(56, &[]),
+    ] {
+        m.extend(part);
+    }
+    m
+}
+
+/// A fragment shader writing one constant colour to location 0.
+fn constant_fragment(rgba: [f32; 4]) -> Vec<u32> {
+    // 1 void, 2 fn, 3 float, 4 vec4, 5 ptr Output vec4, 6 out colour,
+    // 7..10 components, 11 colour, 12 main, 13 label.
+    let mut entry = vec![4, 12];
+    entry.extend(spirv_string("main"));
+    entry.push(6);
+    let mut m = vec![0x0723_0203, 0x0001_0000, 0, 20, 0];
+    for part in [
+        spirv_inst(17, &[1]),
+        spirv_inst(14, &[0, 1]),
+        spirv_inst(15, &entry),
+        spirv_inst(16, &[12, 7]),    // OriginUpperLeft
+        spirv_inst(71, &[6, 30, 0]), // Location 0
+        spirv_inst(19, &[1]),
+        spirv_inst(33, &[2, 1]),
+        spirv_inst(22, &[3, 32]),
+        spirv_inst(23, &[4, 3, 4]),
+        spirv_inst(32, &[5, 3, 4]),
+        spirv_inst(59, &[5, 6, 3]),
+        spirv_inst(43, &[3, 7, rgba[0].to_bits()]),
+        spirv_inst(43, &[3, 8, rgba[1].to_bits()]),
+        spirv_inst(43, &[3, 9, rgba[2].to_bits()]),
+        spirv_inst(43, &[3, 10, rgba[3].to_bits()]),
+        spirv_inst(44, &[4, 11, 7, 8, 9, 10]),
+        spirv_inst(54, &[1, 12, 0, 2]),
+        spirv_inst(248, &[13]),
+        spirv_inst(62, &[6, 11]),
+        spirv_inst(253, &[]),
+        spirv_inst(56, &[]),
+    ] {
+        m.extend(part);
+    }
+    m
+}
+
+#[test]
+fn a_triangle_is_drawn_with_dynamic_rendering_and_read_back() {
+    let Some(host) = headless() else {
+        println!("no Vulkan device: skipped");
+        return;
+    };
+    let memory = Allocator::new(&host);
+    let device = &host.device;
+    const W: u32 = 64;
+    const H: u32 = 48;
+    let format = vk::Format::R8G8B8A8_UNORM;
+
+    let layout_info = vk::PipelineLayoutCreateInfo::default();
+    // SAFETY: a plain creation; destroyed below.
+    let layout = unsafe { device.create_pipeline_layout(&layout_info, None).unwrap() };
+    let vs = fullscreen_vertex();
+    let fs = constant_fragment([1.0, 0.5, 0.25, 1.0]);
+    let formats = [format];
+    let pipeline = host
+        .create_graphics(&GraphicsDesc::simple(&vs, &fs, layout, &formats))
+        .unwrap();
+
+    let image = memory
+        .create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: W,
+                    height: H,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                .initial_layout(vk::ImageLayout::UNDEFINED),
+            Location::DeviceLocal,
+        )
+        .unwrap();
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image.image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(range);
+    // SAFETY: valid description; destroyed below.
+    let view = unsafe { device.create_image_view(&view_info, None).unwrap() };
+    let readback = memory
+        .create_buffer(
+            u64::from(W * H * 4),
+            vk::BufferUsageFlags::TRANSFER_DST,
+            Location::Readback,
+        )
+        .unwrap();
+
+    let barrier = |old, new, src_stage, src_access, dst_stage, dst_access| {
+        vk::ImageMemoryBarrier2::default()
+            .old_layout(old)
+            .new_layout(new)
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .image(image.image)
+            .subresource_range(range)
+    };
+    let mut commands = host.create_command_context().unwrap();
+    // SAFETY: the context is recording; every handle lives until the wait.
+    unsafe {
+        let to_draw = [barrier(
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        )];
+        device.cmd_pipeline_barrier2(
+            commands.buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_draw),
+        );
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            })];
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: W,
+                height: H,
+            },
+        };
+        device.cmd_begin_rendering(
+            commands.buffer,
+            &vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&attachments),
+        );
+        device.cmd_bind_pipeline(
+            commands.buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            pipeline.pipeline,
+        );
+        // Draw only the left half: the scissor is honoured.
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        device.cmd_set_viewport(commands.buffer, 0, &[viewport]);
+        device.cmd_set_scissor(
+            commands.buffer,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: W / 2,
+                    height: H,
+                },
+            }],
+        );
+        device.cmd_draw(commands.buffer, 3, 1, 0, 0);
+        device.cmd_end_rendering(commands.buffer);
+
+        let to_copy = [barrier(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_READ,
+        )];
+        device.cmd_pipeline_barrier2(
+            commands.buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            });
+        device.cmd_copy_image_to_buffer(
+            commands.buffer,
+            image.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback.buffer,
+            &[region],
+        );
+        commands.end().unwrap();
+    }
+    host.submit_command_buffers(&[commands.buffer]).unwrap();
+
+    let mut pixels = vec![0u8; (W * H * 4) as usize];
+    readback.read(0, &mut pixels).unwrap();
+    let at = |x: u32, y: u32| {
+        let i = ((y * W + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // Inside the scissor: the shader's colour (1, 0.5, 0.25).
+    for (x, y) in [(2, 2), (10, 20), (W / 2 - 1, H - 1)] {
+        let p = at(x, y);
+        assert_eq!(p[0], 255, "red at {x},{y}");
+        assert!((126..=129).contains(&p[1]), "green at {x},{y}: {}", p[1]);
+        assert!((63..=65).contains(&p[2]), "blue at {x},{y}: {}", p[2]);
+        assert_eq!(p[3], 255);
+    }
+    // Outside it: the clear colour, untouched.
+    for (x, y) in [(W / 2, 0), (W - 1, H - 1)] {
+        assert_eq!(at(x, y), [0, 0, 0, 255], "clear at {x},{y}");
+    }
+
+    // SAFETY: the work was waited for.
+    unsafe {
+        device.destroy_image_view(view, None);
+        device.destroy_pipeline_layout(layout, None);
     }
 }

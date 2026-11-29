@@ -455,8 +455,10 @@ impl VkHost {
             // `push_next` takes the builder by value and returns it: the
             // result has to be kept, or the chain is never attached (the
             // builders are `Copy`, so a discarded result compiles).
-            let mut features =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_features);
+            let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut descriptor_features)
+                .push_next(&mut features13);
 
             unsafe {
                 instance.get_physical_device_features2(
@@ -465,8 +467,9 @@ impl VkHost {
                 );
             }
 
-            let descriptor_indexing_supported =
-                descriptor_features.runtime_descriptor_array == vk::TRUE
+            let descriptor_indexing_supported = features13.dynamic_rendering == vk::TRUE
+                && features13.synchronization2 == vk::TRUE
+                && descriptor_features.runtime_descriptor_array == vk::TRUE
                 && descriptor_features.descriptor_binding_partially_bound == vk::TRUE
                 && descriptor_features.descriptor_binding_variable_descriptor_count == vk::TRUE
                 && descriptor_features.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
@@ -594,12 +597,19 @@ impl VkHost {
         enabled_descriptor_indexing.descriptor_binding_storage_buffer_update_after_bind = vk::TRUE;
         enabled_descriptor_indexing.descriptor_binding_uniform_buffer_update_after_bind = vk::TRUE;
 
+        // Rendering without render passes and the newer barrier and submit
+        // calls: the graphics path records with both.
+        let mut enabled_13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+
         let device_extensions = [swapchain::NAME.as_ptr()];
 
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
             .enabled_extension_names(&device_extensions)
-            .push_next(&mut enabled_descriptor_indexing);
+            .push_next(&mut enabled_descriptor_indexing)
+            .push_next(&mut enabled_13);
 
         let device = unsafe {
             instance.create_device(
