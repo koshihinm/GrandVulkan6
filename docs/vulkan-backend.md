@@ -1,0 +1,58 @@
+# Native Vulkan backend (work in progress)
+
+The host side of `victory-gpu` is Direct3D 12. This is the start of a native
+Vulkan one, behind the `vulkan-backend` feature of `victory-gpu` and `victory`.
+**D3D12 still does all the rendering.** With `VICTORY_BACKEND=vulkan` the host
+also creates a Vulkan device, gives each host command list a Vulkan command
+buffer and submits them (empty for now): the plumbing, not a picture.
+
+## Build, run, test
+
+```powershell
+cargo build --release -p victory --features vulkan-backend
+# run it as usual with VICTORY_BACKEND=vulkan in the environment, e.g.
+scripts\play-rx7600.ps1 -Exe <game exe> -Build release -Set "VICTORY_BACKEND=vulkan;VICTORY_LOG=info"
+
+cargo check -p victory-gpu --features vulkan-backend
+cargo test -p victory-shader spirv
+cargo test -p victory-gpu vk_root
+```
+
+## Pieces
+
+| File | What it does |
+|------|--------------|
+| `victory-gpu/src/vk_host.rs` | instance, device (Vulkan 1.3, descriptor indexing), queues, swapchain, command contexts, shader module / layout / pipeline helpers |
+| `victory-gpu/src/vk_root.rs` | pure data: a root signature (or a translated shader's host root signature) to a plan of descriptor sets, one push-constant range and a place for each binding |
+| `victory-gpu/src/vk_layout.rs` | that plan as `VkDescriptorSetLayout`s and a `VkPipelineLayout` (unbounded ranges are variable-count, partially bound, update-after-bind) |
+| `victory-shader/src/emit/spirv.rs` | a translated shader's DXIL to SPIR-V through `dxil-spirv`, loaded at run time; bindings placed by a `BindingMap` |
+| `victory-gpu/src/vk_pipeline.rs` | a translated compute shader to a Vulkan compute pipeline, and recording a dispatch |
+
+The chain for one compute shader: host root signature (user data constants,
+root CBVs, SRVs, UAVs, as `pipeline/host.rs` declares it for D3D12) -> `vk_root`
+plan -> SPIR-V with the bindings that plan says -> layouts -> pipeline.
+
+`dxil-spirv` (<https://github.com/HansKristian-Work/dxil-spirv>) is not built
+here. Put its C API library (`dxil-spirv-c-shared.dll`) where `LoadLibrary`
+finds it, or name it in `VICTORY_DXIL_SPIRV`.
+
+## Not done
+
+- Anything that records real work: command lists, resources, barriers, fences,
+  descriptor heaps, presentation. Nothing renders through Vulkan.
+- Shaders that read descriptor tables or pick descriptors from the view heap
+  (SM 6.6 dynamic resources) are refused: their bindings are not in the map.
+  The title uses these heavily.
+- Graphics pipelines (needs dynamic rendering or render passes, and
+  synchronization2, which the device does not enable yet), stage-IO and
+  vertex-input remapping, static samplers.
+- Descriptor types of SRVs and UAVs come from a guess (`vk_layout`); the
+  shader's resource list should decide.
+- Every submit creates a fence and waits for it.
+
+## Pitfalls
+
+- `ash` builders are `Copy` and `push_next` takes `self` by value: keep what it
+  returns, or the chain is silently dropped (`let _ = x.push_next(..)` does
+  nothing).
+- Tests that share the `spirv` mock library's counters must hold its lock.

@@ -80,3 +80,9 @@ Thumbs.db
 # The working notes of this fork (measurements, what was tried): kept locally,
 # never in a release.
 /internal/
+
+# Local scratch: editor backups, run logs and driver caches dropped in the tree
+*.bak
+*.before-*
+/*.log
+/vkd3d-proton.cache*
