@@ -309,7 +309,17 @@ extern "system" fn present(
         // SAFETY: the plane lists `count` resources.
         .and_then(|p| crate::vk_exec::presented(unsafe { *p.resources }));
     if frame.is_power_of_two() {
-        tracing::info!(frame, shown = ?shown.map(|(_, size, format)| (size, format)), "the presented picture");
+        // What drew it: clears, draws as a target, copies and uploads.
+        let writes = first
+            .filter(|p| p.count > 0 && !p.resources.is_null())
+            // SAFETY: as above.
+            .and_then(|p| crate::vk_exec::writes_to(unsafe { *p.resources }));
+        tracing::info!(
+            frame,
+            shown = ?shown.map(|(_, size, format)| (size, format)),
+            writes = ?writes.map(|[clears, draws, copies]| format!("clears {clears}, draws {draws}, copies {copies}")),
+            "the presented picture"
+        );
     }
     if let Some(host) = crate::vk::host() {
         host.present_from(shown.map(|(image, size, _)| (image, size)), [0.0, 0.0, 0.0, 1.0]);

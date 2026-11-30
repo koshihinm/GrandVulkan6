@@ -48,6 +48,8 @@ pub(crate) struct Image {
     /// memory last uploaded, and the submission it was last looked at.
     content: Option<[u8; 32]>,
     looked: u64,
+    /// What wrote it: clears, draws (as a target), copies and uploads.
+    writes: [u64; 3],
 }
 
 impl Image {
@@ -308,6 +310,7 @@ impl Exec {
         }
         if gpu.submit_command_buffers(&[c.buffer]).is_ok() {
             image.content = Some(hash);
+            image.writes[2] += 1;
             self.stats.uploads += 1;
             self.stats.uploaded_bytes += linear.len() as u64;
         }
@@ -480,6 +483,13 @@ impl Exec {
         Some((scratch, at))
     }
 
+    /// Counts a copy into the image of `resource`.
+    fn wrote(&mut self, resource: usize) {
+        if let Some(i) = self.images.get_mut(&resource) {
+            i.writes[2] += 1;
+        }
+    }
+
     /// Ends the render scope `open`, if one is.
     fn end_rendering(&self, buffer: vk::CommandBuffer, open: &mut Option<Open>) {
         if open.take().is_some() {
@@ -502,6 +512,7 @@ impl Exec {
             return None;
         }
         Self::prepare(&gpu.device, buffer, image);
+        image.writes[1] += 1;
         let format = match vk_resource::format(tv.format) {
             Some(f) if !tv.depth && tv.format != 0 && texel_bytes(f) == texel_bytes(image.format) => f,
             _ => image.format,
@@ -902,6 +913,7 @@ impl Exec {
                             ready: false,
                             content: None,
                             looked: 0,
+                            writes: [0; 3],
                         },
                     );
                     self.upload(key);
@@ -1005,6 +1017,7 @@ impl Exec {
                     let Some(view) = crate::descriptor::target_view(*handle) else { continue };
                     let Some(image) = self.image(view.resource) else { continue };
                     Self::prepare(device, buffer, image);
+                    image.writes[0] += 1;
                     let range = vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .base_mip_level(view.mip.min(image.mips - 1))
@@ -1034,6 +1047,7 @@ impl Exec {
                     let Some(view) = crate::descriptor::target_view(*handle) else { continue };
                     let Some(image) = self.image(view.resource) else { continue };
                     Self::prepare(device, buffer, image);
+                    image.writes[0] += 1;
                     let mut aspect = vk::ImageAspectFlags::empty();
                     if flags & 1 != 0 && image.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                         aspect |= vk::ImageAspectFlags::DEPTH;
@@ -1065,16 +1079,19 @@ impl Exec {
                 }
                 Cmd::CopyResource { dst, src } => {
                     if self.copy(buffer, *dst, 0, *src, 0, [0; 3], None, true) {
+                        self.wrote(*dst);
                         work = true;
                     }
                 }
                 Cmd::CopyTexture { dst, dst_sub, src, src_sub, at, area } => {
                     if self.copy(buffer, *dst, *dst_sub, *src, *src_sub, *at, *area, false) {
+                        self.wrote(*dst);
                         work = true;
                     }
                 }
                 Cmd::Resolve { dst, dst_sub, src, src_sub } => {
                     if self.resolve(buffer, *dst, *dst_sub, *src, *src_sub) {
+                        self.wrote(*dst);
                         work = true;
                     }
                 }
@@ -1085,6 +1102,9 @@ impl Exec {
                 }
                 Cmd::CopyFootprint { to_texture, texture, sub, address, footprint, at, area } => {
                     if self.copy_footprint(buffer, *to_texture, *texture, *sub, *address, *footprint, *at, *area) {
+                        if *to_texture {
+                            self.wrote(*texture);
+                        }
                         work = true;
                     }
                 }
@@ -1406,6 +1426,12 @@ pub(crate) fn execute(lists: &[This]) {
 /// the title's work has made one, with its size and format.
 pub(crate) fn presented(resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
     presented_from(&exec()?.lock().unwrap_or_else(|e| e.into_inner()), resource)
+}
+
+/// What has written the image of `resource` so far: clears, draws (as a
+/// target), copies and uploads; `None` without an image.
+pub(crate) fn writes_to(resource: This) -> Option<[u64; 3]> {
+    exec()?.lock().unwrap_or_else(|e| e.into_inner()).images.get(&(resource as usize)).map(|i| i.writes)
 }
 
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
