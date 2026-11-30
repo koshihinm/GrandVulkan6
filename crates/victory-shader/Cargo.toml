@@ -19,5 +19,9 @@ diagnostics = []
 name = "guard_runs"
 harness = false
 
+[target.'cfg(windows)'.dependencies]
+# Loading the DXIL to SPIR-V converter (`emit::spirv`).
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+
 [lints]
 workspace = true

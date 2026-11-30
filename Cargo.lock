@@ -696,6 +696,7 @@ dependencies = [
  "blake3",
  "tracing",
  "victory-formats",
+ "victory-shader",
  "windows-sys",
 ]
 
@@ -754,6 +755,7 @@ name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "windows-sys",
  "zlib-rs",
 ]
 

@@ -21,10 +21,11 @@
                                          victory-shader ◄─► cache_dir
 ```
 
-The host side is Vulkan only (`victory-gpu`'s `vk` module): the device, its
-queue and the swap chain the title's presents are shown through. Drawing
-waits for the shader translator's SPIR-V back end: the title's draws,
-dispatches and copies are taken and counted, not run.
+The host side is Vulkan only (`victory-gpu`'s `vk*` modules,
+[vulkan-backend.md](vulkan-backend.md)): the device, its queue, the swap chain
+the title's presents are shown through, and the title's pipelines made from
+its translated shaders. The title's draws, dispatches and copies are taken and
+counted, not run yet.
 
 ## Crates
 
@@ -99,5 +100,6 @@ index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
 
-The back end (`victory_shader::emit`) writes DXIL, which Vulkan does not
-take: it is the reference for the SPIR-V back end that replaces it.
+The back end (`victory_shader::emit`) writes DXIL; `victory_shader::emit::spirv`
+turns that into SPIR-V through `dxil-spirv` for the Vulkan host
+([vulkan-backend.md](vulkan-backend.md)).

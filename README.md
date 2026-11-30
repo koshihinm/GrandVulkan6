@@ -32,21 +32,12 @@ built on it, was taken out first. Vulkan does not yet draw the title's frames:
 | Host device | **Vulkan** (`crates/victory-gpu/src/vk.rs`): the loader is opened at run time, one graphics and compute queue |
 | Presentation | **Vulkan swap chain** on the title's window (or one of ours): one frame shown for each title present |
 | The title's draws, dispatches and copies | taken and counted, **not run on the card yet** |
-| Shaders | translated from the console's GPU code to DXIL (`victory translate` reports coverage); Vulkan needs SPIR-V, so the translator needs a SPIR-V back end before anything draws |
+| Shaders | translated from the console's GPU code to DXIL, then to SPIR-V through `dxil-spirv` (loaded at run time); as the title binds pipelines they are made in Vulkan on a worker thread and the log tallies how many make it ([docs/vulkan-backend.md](docs/vulkan-backend.md)) |
 
 So a run today goes as far as the title's own frames and shows a black window
-at the title's frame rate. The next steps, in order:
-
-1. a SPIR-V back end for `victory-shader` (the IR, structurisation and
-   resource tracing in front of it stay as they are);
-2. title memory imported into Vulkan (`VK_EXT_external_memory_host`): the
-   console's memory is unified, so buffers and textures can be read by the
-   card where the title has them;
-3. descriptor heaps as descriptor buffers (`VK_EXT_descriptor_buffer`), root
-   signatures as pipeline layouts, and the title's fences as timeline
-   semaphores;
-4. lists recorded into Vulkan command buffers, and the title's presented plane
-   shown in place of the black frame.
+at the title's frame rate. The next steps are in
+[docs/vulkan-backend.md](docs/vulkan-backend.md): the descriptor heaps, title
+memory on the card, then recording the lists.
 
 What was removed with Direct3D 12: the host FidelityFX upscaler and AMD frame
 generation, the D3D12 performance work (thin lists, the relay, landings, the
@@ -67,6 +58,7 @@ git clone <this repository>
 cd GrandVulkan6
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --release -p victory
+copy <dxil-spirv-c-shared.dll> target\release\    # docs/vulkan-backend.md, "dxil-spirv"
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
@@ -77,6 +69,8 @@ Vulkan switches:
 | `VICTORY_VK_ADAPTER=<index>` | the physical device, by its index in the Vulkan loader's list (default: the first discrete one) |
 | `VICTORY_VK_VALIDATION=1` | the Khronos validation layer, if it is installed |
 | `VICTORY_WINDOW=<width>x<height>` | the size of our window, when the title makes none (default 1920x1080) |
+| `VICTORY_DXIL_SPIRV=<path>` | the `dxil-spirv` library, if not `dxil-spirv-c-shared.dll` beside `victory.exe` |
+| `VICTORY_VK_PIPELINES=0` | the title's pipelines are not made in Vulkan |
 
 The log names the device (`host Vulkan device ready`) and the swap chain
 (`host swap chain ready`). Commands and upstream's own description:

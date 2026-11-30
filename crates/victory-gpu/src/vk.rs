@@ -15,26 +15,19 @@
 //!   the loader's list (by default the first discrete one, else the first).
 //! - `VICTORY_VK_VALIDATION=1`: the Khronos validation layer, if installed.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use ash::{Device, Entry, Instance, khr, vk};
+use ash::{Entry, khr, vk};
 
-/// The host GPU.
+pub use crate::vk_gpu::{Gpu, GpuError as Error};
+use crate::vk_gpu::has;
+
+/// The host GPU: the device ([`Host::gpu`]) and the swap chain.
 pub struct Host {
-    _entry: Entry,
-    #[cfg_attr(not(windows), allow(dead_code))] // the swap chain's
-    instance: Instance,
-    physical: vk::PhysicalDevice,
-    device: Device,
-    /// The queue family of [`Host::queue`].
-    family: u32,
-    /// The one queue we submit to; Vulkan wants submissions to it kept apart.
-    queue: Mutex<vk::Queue>,
-    name: String,
-    /// Bytes of device-local memory (the largest device-local heap).
-    local_bytes: u64,
+    /// The device every `vk_*` module works on.
+    pub gpu: Gpu,
     /// Whether the device reported itself lost.
     lost: AtomicBool,
     surface: Option<khr::surface::Instance>,
@@ -45,9 +38,7 @@ pub struct Host {
     presenter: Mutex<Option<Presenter>>,
 }
 
-// SAFETY: Vulkan handles are plain values; the dispatch tables are read-only,
-// and what Vulkan wants externally synchronized (the queue, the presenter's
-// objects) is behind a lock.
+// SAFETY: as for `Gpu`; the presenter's objects are behind a lock.
 unsafe impl Sync for Host {}
 // SAFETY: as above.
 unsafe impl Send for Host {}
@@ -59,10 +50,11 @@ pub fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match Host::new() {
         Ok(host) => {
             tracing::info!(
-                device = host.name,
-                local_mib = host.local_bytes >> 20,
-                family = host.family,
+                device = host.gpu.name,
+                local_mib = host.gpu.local_bytes() >> 20,
+                family = host.gpu.family,
                 presents = host.can_present.load(Ordering::Relaxed),
+                bindless = host.gpu.descriptor_indexing,
                 "host Vulkan device ready"
             );
             Some(host)
@@ -73,33 +65,6 @@ pub fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
-}
-
-/// Why the host could not be made.
-#[derive(Debug)]
-pub enum Error {
-    /// The Vulkan loader is not installed.
-    Loader(String),
-    /// A Vulkan call failed.
-    Vk(&'static str, vk::Result),
-    /// No physical device can be used.
-    NoDevice,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Loader(e) => write!(f, "the Vulkan loader could not be opened ({e})"),
-            Error::Vk(what, r) => write!(f, "{what} failed ({r:?})"),
-            Error::NoDevice => write!(f, "no Vulkan device with a graphics and compute queue"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-fn has(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
-    available.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
 }
 
 impl Host {
@@ -142,22 +107,19 @@ impl Host {
             .enabled_layer_names(&layers);
         // SAFETY: the description and the names it points to live through the call.
         let instance = unsafe { entry.create_instance(&info, None) }.map_err(|e| Error::Vk("vkCreateInstance", e))?;
-        match Self::with_instance(&entry, &instance, win32) {
-            Ok(parts) => Ok(Host {
-                _entry: entry,
-                instance,
-                physical: parts.physical,
-                device: parts.device,
-                family: parts.family,
-                queue: Mutex::new(parts.queue),
-                name: parts.name,
-                local_bytes: parts.local_bytes,
+        let asked = std::env::var("VICTORY_VK_ADAPTER").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let surface = win32.then(|| khr::surface::Instance::new(&entry, &instance));
+        #[cfg(windows)]
+        let win32_loader = win32.then(|| khr::win32_surface::Instance::new(&entry, &instance));
+        match Gpu::on_instance(entry, instance.clone(), asked, win32) {
+            Ok(gpu) => Ok(Host {
                 lost: AtomicBool::new(false),
-                surface: parts.surface,
+                surface,
                 #[cfg(windows)]
-                win32: parts.win32,
-                can_present: AtomicBool::new(parts.can_present),
+                win32: win32_loader,
+                can_present: AtomicBool::new(gpu.swapchain),
                 presenter: Mutex::new(None),
+                gpu,
             }),
             Err(e) => {
                 // SAFETY: nothing was made from the instance.
@@ -167,79 +129,9 @@ impl Host {
         }
     }
 
-    fn with_instance(entry: &Entry, instance: &Instance, win32: bool) -> Result<Parts, Error> {
-        // SAFETY: plain queries of a live instance.
-        let physicals =
-            unsafe { instance.enumerate_physical_devices() }.map_err(|e| Error::Vk("vkEnumeratePhysicalDevices", e))?;
-        let usable: Vec<(usize, vk::PhysicalDevice, u32)> = physicals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| {
-                // SAFETY: as above.
-                let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
-                let wanted = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-                let family = families.iter().position(|f| f.queue_count > 0 && f.queue_flags.contains(wanted))?;
-                Some((i, p, family as u32))
-            })
-            .collect();
-        let asked = std::env::var("VICTORY_VK_ADAPTER").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let discrete = |p: vk::PhysicalDevice| {
-            // SAFETY: as above.
-            unsafe { instance.get_physical_device_properties(p) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
-        };
-        let &(_, physical, family) = asked
-            .and_then(|a| usable.iter().find(|&&(i, _, _)| i == a))
-            .or_else(|| usable.iter().find(|&&(_, p, _)| discrete(p)))
-            .or_else(|| usable.first())
-            .ok_or(Error::NoDevice)?;
-        // SAFETY: as above.
-        let properties = unsafe { instance.get_physical_device_properties(physical) };
-        let name = properties.device_name_as_c_str().map_or_else(|_| "?".to_owned(), |n| n.to_string_lossy().into_owned());
-        // SAFETY: as above.
-        let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let local_bytes = memory.memory_heaps[..memory.memory_heap_count as usize]
-            .iter()
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .max()
-            .unwrap_or(0);
-        // SAFETY: as above.
-        let available = unsafe { instance.enumerate_device_extension_properties(physical) }
-            .map_err(|e| Error::Vk("vkEnumerateDeviceExtensionProperties", e))?;
-        let can_present = win32 && has(&available, khr::swapchain::NAME);
-        let extensions: Vec<*const c_char> =
-            if can_present { vec![khr::swapchain::NAME.as_ptr()] } else { Vec::new() };
-        let priorities = [1.0f32];
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-        // SAFETY: the description and what it points to live through the call.
-        let device =
-            unsafe { instance.create_device(physical, &info, None) }.map_err(|e| Error::Vk("vkCreateDevice", e))?;
-        // SAFETY: the family and index were asked for at creation.
-        let queue = unsafe { device.get_device_queue(family, 0) };
-        let surface = win32.then(|| khr::surface::Instance::new(entry, instance));
-        Ok(Parts {
-            physical,
-            device,
-            family,
-            queue,
-            name,
-            local_bytes,
-            surface,
-            #[cfg(windows)]
-            win32: win32.then(|| khr::win32_surface::Instance::new(entry, instance)),
-            can_present,
-        })
-    }
-
     /// The device's name, as its driver gives it.
     pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Bytes of the device's own memory.
-    pub fn local_bytes(&self) -> u64 {
-        self.local_bytes
+        &self.gpu.name
     }
 
     /// Whether the device was lost (the console device is then removed too).
@@ -282,26 +174,6 @@ impl Host {
             }
         }
     }
-
-    fn submit(&self, info: &vk::SubmitInfo<'_>, fence: vk::Fence) -> Result<(), vk::Result> {
-        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the queue is ours and held; the description lives through the call.
-        unsafe { self.device.queue_submit(*queue, std::slice::from_ref(info), fence) }
-    }
-}
-
-/// What [`Host::with_instance`] makes.
-struct Parts {
-    physical: vk::PhysicalDevice,
-    device: Device,
-    family: u32,
-    queue: vk::Queue,
-    name: String,
-    local_bytes: u64,
-    surface: Option<khr::surface::Instance>,
-    #[cfg(windows)]
-    win32: Option<khr::win32_surface::Instance>,
-    can_present: bool,
 }
 
 /// Frames recorded ahead of the card.
@@ -351,15 +223,15 @@ impl Presenter {
         // SAFETY: a live window of this process.
         let surface = unsafe { win32.create_win32_surface(&info, None) }.map_err(|e| format!("vkCreateWin32SurfaceKHR: {e:?}"))?;
         // SAFETY: a plain query.
-        let supported = unsafe { surfaces.get_physical_device_surface_support(host.physical, host.family, surface) };
+        let supported = unsafe { surfaces.get_physical_device_surface_support(host.gpu.physical_device, host.gpu.family, surface) };
         if supported != Ok(true) {
             // SAFETY: made above, used by nothing.
             unsafe { surfaces.destroy_surface(surface, None) };
             return Err("the device's queue cannot present to the window".into());
         }
-        let device = &host.device;
+        let device = &host.gpu.device;
         let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(host.family)
+            .queue_family_index(host.gpu.family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: plain object creation on our device.
         let made = unsafe {
@@ -381,7 +253,7 @@ impl Presenter {
         let (pool, frames) = made.map_err(|e| format!("frame objects: {e:?}"))?;
         let mut presenter = Presenter {
             surface,
-            loader: khr::swapchain::Device::new(&host.instance, device),
+            loader: khr::swapchain::Device::new(&host.gpu.instance, device),
             swapchain: vk::SwapchainKHR::null(),
             images: Vec::new(),
             ready: Vec::new(),
@@ -404,11 +276,11 @@ impl Presenter {
     /// (Re)makes the swap chain for the window's size now.
     fn remake(&mut self, host: &Host) -> Result<(), vk::Result> {
         let Some(surfaces) = &host.surface else { return Err(vk::Result::ERROR_SURFACE_LOST_KHR) };
-        let device = &host.device;
+        let device = &host.gpu.device;
         // SAFETY: plain queries.
-        let caps = unsafe { surfaces.get_physical_device_surface_capabilities(host.physical, self.surface) }?;
+        let caps = unsafe { surfaces.get_physical_device_surface_capabilities(host.gpu.physical_device, self.surface) }?;
         // SAFETY: as above.
-        let formats = unsafe { surfaces.get_physical_device_surface_formats(host.physical, self.surface) }?;
+        let formats = unsafe { surfaces.get_physical_device_surface_formats(host.gpu.physical_device, self.surface) }?;
         let format = formats
             .iter()
             .copied()
@@ -445,7 +317,7 @@ impl Presenter {
             .old_swapchain(self.swapchain);
         // SAFETY: nothing of ours is in flight on the old chain once the queue is idle.
         unsafe {
-            let queue = host.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = host.gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
             device.queue_wait_idle(*queue)?;
         }
         // SAFETY: the description lives through the call; the surface is ours.
@@ -479,7 +351,7 @@ impl Presenter {
                 return Ok(());
             }
         }
-        let device = &host.device;
+        let device = &host.gpu.device;
         let frame = &self.frames[self.at];
         self.at = (self.at + 1) % self.frames.len();
         // SAFETY: the frame's objects are ours; the card is done with them
@@ -567,11 +439,11 @@ impl Presenter {
             .wait_dst_stage_mask(&stages)
             .command_buffers(&commands)
             .signal_semaphores(&signals);
-        host.submit(&submit, frame.done)?;
+        host.gpu.submit(&submit, frame.done)?;
         let chains = [self.swapchain];
         let indices = [index as u32];
         let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&chains).image_indices(&indices);
-        let queue = host.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = host.gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the queue is held; the description lives through the call.
         match unsafe { self.loader.queue_present(*queue, &present) } {
             Ok(suboptimal) => self.stale |= suboptimal,

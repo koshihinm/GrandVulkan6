@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 victory-formats.workspace = true
+victory-shader.workspace = true
 ash = "0.38.0"
 
 [features]

@@ -36,6 +36,14 @@ pub mod root;
 pub mod signature;
 pub mod timeline;
 pub mod vk;
+pub mod vk_gpu;
+pub mod vk_graphics;
+pub mod vk_layout;
+pub mod vk_memory;
+pub mod vk_pipeline;
+pub mod vk_resource;
+pub mod vk_root;
+mod vk_title;
 
 
 

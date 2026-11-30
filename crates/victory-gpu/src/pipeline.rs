@@ -57,6 +57,13 @@ pub(crate) struct Shader {
     container: Vec<u8>,
 }
 
+impl Shader {
+    /// The container the title passed.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -89,19 +96,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         })
         .clone()
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[repr(C)]
 struct Pipeline {
@@ -169,16 +163,8 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+    crate::vk_title::bound(&p.shaders);
 }
-
-
-
-
-
-
-
-
-
 
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
@@ -354,11 +340,6 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
-
-
-
-
-
 
 #[cfg(test)]
 mod tests {

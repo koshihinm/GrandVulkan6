@@ -87,6 +87,7 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+pub mod spirv;
 mod threading;
 mod wave;
 
