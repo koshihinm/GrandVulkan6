@@ -23,10 +23,12 @@ use victory_shader::HwStage;
 use victory_shader::emit::spirv::{self, Api};
 use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
-use crate::pipeline::Shader;
-use crate::vk_gpu::Gpu;
+use crate::pipeline::{GraphicsState, Shader};
+use crate::vk_gpu::{Gpu, VkShaderModule};
+use crate::vk_heap::{HeapLayouts, StaticSamplers};
+use crate::vk_layout::{DEFAULT_MAX_UNBOUNDED, PlanLayout};
 use crate::vk_pipeline::{VkCompute, binding_map};
-use crate::vk_root::{self, HostRootInput, Visibility};
+use crate::vk_root::{self, HostRootInput, Plan, RangeKind, Visibility};
 
 /// What the worker is given: a pipeline (the title's object) and its
 /// shaders, by stage.
@@ -46,6 +48,74 @@ pub(crate) struct Compute {
 
 /// The compute pipelines made, by the title's pipeline object.
 static COMPUTE: Mutex<Option<HashMap<usize, Arc<Compute>>>> = Mutex::new(None);
+
+/// One stage of a graphics pipeline: its translation and where its user
+/// data begins in the push constants (words).
+pub(crate) struct GraphicsStage {
+    pub(crate) host: Arc<HostShader>,
+    pub(crate) push_offset: u32,
+}
+
+/// What a graphics pipeline is made from for the title's graphics
+/// pipeline: the shader modules, the layout they share and the title's
+/// state; the Vulkan pipelines themselves are made by the formats of the
+/// targets a draw renders to ([`Graphics::pipeline`]).
+pub(crate) struct Graphics {
+    pub(crate) layout: PlanLayout,
+    pub(crate) plan: Plan,
+    pub(crate) statics: Option<StaticSamplers>,
+    modules: Vec<(ash::vk::ShaderStageFlags, VkShaderModule)>,
+    pub(crate) stages: Vec<GraphicsStage>,
+    /// The root views of every stage (what fills set 0).
+    pub(crate) root_cbvs: Vec<u8>,
+    pub(crate) root_srvs: Vec<u8>,
+    pub(crate) root_uavs: Vec<u8>,
+    pub(crate) user_data_dwords: u32,
+    pub(crate) state: Arc<GraphicsState>,
+    /// Whether it has a mesh stage (drawn with mesh dispatches).
+    pub(crate) mesh: bool,
+    /// The first stage's hash, as the log names it.
+    pub(crate) hash: String,
+    /// The pipelines made, by target formats; `None` if one was refused.
+    made: Mutex<HashMap<(Vec<ash::vk::Format>, ash::vk::Format), Option<ash::vk::Pipeline>>>,
+}
+
+impl Graphics {
+    /// The pipeline for targets of `colors` and `depth`, made if need be;
+    /// `None` if Vulkan refuses it.
+    pub(crate) fn pipeline(&self, gpu: &Gpu, colors: &[ash::vk::Format], depth: ash::vk::Format) -> Option<ash::vk::Pipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        *made.entry((colors.to_vec(), depth)).or_insert_with(|| {
+            let stages: Vec<_> = self.modules.iter().map(|(s, m)| (*s, m.handle)).collect();
+            match gpu.create_title_graphics(&stages, self.layout.pipeline_layout, &self.state, colors, depth) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(pipeline = self.hash, ?colors, ?depth, "a graphics pipeline was refused ({e:?})");
+                    None
+                }
+            }
+        })
+    }
+
+    /// Each stage's root input, as one root signature.
+    pub(crate) fn root_input(&self) -> HostRootInput<'_> {
+        HostRootInput {
+            user_data_dwords: self.user_data_dwords,
+            root_cbvs: &self.root_cbvs,
+            root_srvs: &self.root_srvs,
+            root_uavs: &self.root_uavs,
+        }
+    }
+}
+
+/// The graphics pipelines made, by the title's pipeline object.
+static GRAPHICS: Mutex<Option<HashMap<usize, Arc<Graphics>>>> = Mutex::new(None);
+
+/// What the graphics pipeline for the title's `pipeline` is made from, if
+/// it is made.
+pub(crate) fn graphics(pipeline: usize) -> Option<Arc<Graphics>> {
+    GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&pipeline).cloned()
+}
 
 /// The compute pipeline made for the title's `pipeline`, if it is made.
 pub(crate) fn compute(pipeline: usize) -> Option<Arc<Compute>> {
@@ -159,15 +229,136 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
                     Ok(true)
                 }
                 stages => {
-                    for host in stages {
-                        convert(&api, host, heap.is_some()).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
-                    }
+                    let Some(state) = crate::pipeline::graphics_state(job.pipeline) else {
+                        for host in stages {
+                            convert(&api, host, heap.is_some()).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+                        }
+                        return Ok(false);
+                    };
+                    let made = make_graphics(gpu, &api, stages, state, heap, limits.max_push_constants_size, &job.shaders[0].hash)?;
+                    GRAPHICS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashMap::new)
+                        .insert(job.pipeline, Arc::new(made));
                     Ok(false)
                 }
             }
         })();
         tally.note(result);
     }
+}
+
+/// The shader modules and layout of a graphics pipeline of the translated
+/// `stages` and the title's `state`: one root signature for every stage
+/// (the root views of all of them; each stage's user data after the
+/// previous stage's in the push constants; their immediate samplers one
+/// after another in the immediate samplers' set). The pipeline for the
+/// state's own target formats is made too, to find refusals early.
+fn make_graphics(
+    gpu: &Gpu,
+    api: &Api,
+    stages: &[Arc<HostShader>],
+    state: Arc<GraphicsState>,
+    heap: Option<&HeapLayouts>,
+    max_push: u32,
+    hash: &str,
+) -> Result<Graphics, String> {
+    use ash::vk::ShaderStageFlags as S;
+    let mut flags = Vec::new();
+    for host in stages {
+        flags.push(match host.stage {
+            HwStage::Vs => S::VERTEX,
+            HwStage::Ps => S::FRAGMENT,
+            HwStage::Ms if gpu.mesh_shaders => S::MESH_EXT,
+            HwStage::Ms => return Err("mesh stage without VK_EXT_mesh_shader".into()),
+            other => return Err(format!("{other:?} stage")),
+        });
+    }
+    let union = |pick: fn(&HostShader) -> &Vec<u8>| {
+        let mut all: Vec<u8> = stages.iter().flat_map(|h| pick(h).iter().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    let (root_cbvs, root_srvs, root_uavs) = (union(|h| &h.root_cbvs), union(|h| &h.root_srvs), union(|h| &h.root_uavs));
+    let mut offsets = Vec::new();
+    let mut user_data_dwords = 0;
+    for host in stages {
+        offsets.push(user_data_dwords);
+        user_data_dwords += host.user_data_dwords();
+    }
+    if user_data_dwords * 4 > max_push {
+        return Err(format!("user data of {user_data_dwords} dwords is more than the push constants hold"));
+    }
+    let input = HostRootInput { user_data_dwords, root_cbvs: &root_cbvs, root_srvs: &root_srvs, root_uavs: &root_uavs };
+    let (params, bindings) = vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
+    let plan = vk_root::plan(&params).map_err(|e| e.to_string())?;
+    let mapped = vk_root::map_bindings(&plan, &bindings);
+    let all_statics: Vec<_> = stages.iter().flat_map(|h| h.static_samplers.iter().cloned()).collect();
+    let statics = match (heap, all_statics.is_empty()) {
+        (Some(_), false) => Some(gpu.create_static_samplers(&all_statics).map_err(|e| format!("immediate samplers: {e:?}"))?),
+        _ => None,
+    };
+    let mut modules = Vec::new();
+    let mut graphics_stages = Vec::new();
+    let mut sampler_base = 0;
+    for ((host, &stage), &offset) in stages.iter().zip(&flags).zip(&offsets) {
+        let mut map = binding_map(&plan, &mapped, heap.map(|_| crate::vk_heap::HEAP));
+        for e in &mut map.entries {
+            if e.class == spirv::Class::Cbv && e.space == USER_DATA_SPACE && e.register == 0 {
+                e.target = spirv::Target::Push { offset_in_words: offset };
+            }
+        }
+        if statics.is_some() && !host.static_samplers.is_empty() {
+            map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
+            map.static_sampler_base = sampler_base;
+        }
+        sampler_base += host.static_samplers.len() as u32;
+        let words = spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+        let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
+        modules.push((stage, module));
+        graphics_stages.push(GraphicsStage { host: host.clone(), push_offset: offset });
+    }
+    let layout = gpu
+        .create_layout_from_plan(
+            &plan,
+            &|b| match b.kind {
+                RangeKind::Cbv => ash::vk::DescriptorType::UNIFORM_BUFFER,
+                RangeKind::Sampler => ash::vk::DescriptorType::SAMPLER,
+                RangeKind::Srv | RangeKind::Uav => ash::vk::DescriptorType::STORAGE_BUFFER,
+            },
+            gpu.mesh_shaders,
+            DEFAULT_MAX_UNBOUNDED,
+            max_push,
+            heap,
+            statics.as_ref().map(|s| s.layout),
+        )
+        .map_err(|e| format!("layout: {e}"))?;
+    let mesh = flags.contains(&S::MESH_EXT);
+    let graphics = Graphics {
+        layout,
+        plan,
+        statics,
+        modules,
+        stages: graphics_stages,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        user_data_dwords,
+        state,
+        mesh,
+        hash: hash.to_owned(),
+        made: Mutex::new(HashMap::new()),
+    };
+    // The state's own formats, made now.
+    let colors: Vec<ash::vk::Format> =
+        graphics.state.targets.iter().map(|&f| crate::vk_resource::format(f).unwrap_or(ash::vk::Format::UNDEFINED)).collect();
+    let depth = crate::vk_resource::format(graphics.state.depth_format).map_or(ash::vk::Format::UNDEFINED, crate::vk_resource::depth_format);
+    if graphics.pipeline(gpu, &colors, depth).is_none() {
+        return Err("Vulkan refused the pipeline".into());
+    }
+    Ok(graphics)
 }
 
 /// `host`'s SPIR-V, with its root user data as push constants, its root

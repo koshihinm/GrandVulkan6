@@ -124,9 +124,9 @@ pub(crate) struct GraphicsState {
     /// slope-scaled bias (f32), depth clip, multisample, lines, forced
     /// samples, conservative.
     pub(crate) raster: [u32; 11],
-    /// Depth on, depth write mask, depth function, stencil on, read mask,
-    /// write mask, then front and back faces (fail, depth fail, pass,
-    /// function), then (depth-stencil 1) depth bounds.
+    /// Depth on, depth write mask, depth function, stencil on, the read
+    /// and write masks (bytes 0 and 1), then front and back faces (fail,
+    /// depth fail, pass, function), then (depth-stencil 1) depth bounds.
     pub(crate) depth: [u32; 14],
     /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
     pub(crate) topology: u32,
@@ -150,7 +150,7 @@ impl Default for GraphicsState {
             // Solid, back, clockwise, no bias, depth clip.
             raster: [3, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0],
             // Depth on, all, less; stencil off, masks 0xff, keep/always.
-            depth: [1, 1, 2, 0, 0xFF, 0xFF, 1, 1, 1, 8, 1, 1, 1, 8],
+            depth: [1, 1, 2, 0, 0xFFFF, 1, 1, 1, 8, 1, 1, 1, 8, 0],
             topology: 3,
             targets: Vec::new(),
             depth_format: 0,

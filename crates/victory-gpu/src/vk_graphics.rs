@@ -14,6 +14,7 @@ use std::fmt;
 
 use ash::{Device, vk};
 
+use crate::pipeline::GraphicsState;
 use crate::vk_gpu::Gpu;
 
 #[derive(Debug)]
@@ -194,6 +195,195 @@ impl Gpu {
                     }
                 }
                 Err(error.into())
+            }
+        }
+    }
+}
+
+/// `D3D12_BLEND` as a Vulkan blend factor.
+fn blend_factor(d3d: u32) -> vk::BlendFactor {
+    use vk::BlendFactor as B;
+    match d3d {
+        1 => B::ZERO,
+        3 => B::SRC_COLOR,
+        4 => B::ONE_MINUS_SRC_COLOR,
+        5 => B::SRC_ALPHA,
+        6 => B::ONE_MINUS_SRC_ALPHA,
+        7 => B::DST_ALPHA,
+        8 => B::ONE_MINUS_DST_ALPHA,
+        9 => B::DST_COLOR,
+        10 => B::ONE_MINUS_DST_COLOR,
+        11 => B::SRC_ALPHA_SATURATE,
+        14 => B::CONSTANT_COLOR,
+        15 => B::ONE_MINUS_CONSTANT_COLOR,
+        16 => B::SRC1_COLOR,
+        17 => B::ONE_MINUS_SRC1_COLOR,
+        18 => B::SRC1_ALPHA,
+        19 => B::ONE_MINUS_SRC1_ALPHA,
+        20 => B::CONSTANT_ALPHA,
+        21 => B::ONE_MINUS_CONSTANT_ALPHA,
+        _ => B::ONE,
+    }
+}
+
+/// `D3D12_BLEND_OP` as a Vulkan blend op.
+fn blend_op(d3d: u32) -> vk::BlendOp {
+    match d3d {
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+/// `D3D12_COMPARISON_FUNC` as a Vulkan compare op (0, none: always).
+pub(crate) fn compare_op(d3d: u32) -> vk::CompareOp {
+    match d3d {
+        1..=8 => vk::CompareOp::from_raw(d3d as i32 - 1),
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+/// `D3D12_STENCIL_OP` as a Vulkan stencil op.
+fn stencil_op(d3d: u32) -> vk::StencilOp {
+    match d3d {
+        1..=8 => vk::StencilOp::from_raw(d3d as i32 - 1),
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+/// The blend attachment of render target `rt` of `state`.
+fn blend_attachment(state: &GraphicsState, rt: usize) -> vk::PipelineColorBlendAttachmentState {
+    let rt = if state.blend[1] != 0 { rt } else { 0 };
+    let w = &state.blend[2 + rt * 10..2 + rt * 10 + 10];
+    vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(w[0] != 0)
+        .src_color_blend_factor(blend_factor(w[2]))
+        .dst_color_blend_factor(blend_factor(w[3]))
+        .color_blend_op(blend_op(w[4]))
+        .src_alpha_blend_factor(blend_factor(w[5]))
+        .dst_alpha_blend_factor(blend_factor(w[6]))
+        .alpha_blend_op(blend_op(w[7]))
+        .color_write_mask(vk::ColorComponentFlags::from_raw(w[9] & 0xF))
+}
+
+impl Gpu {
+    /// A pipeline for the title's graphics `state`, of the shader `stages`
+    /// (`main` each), rendering to `colors` (`UNDEFINED`: no target there)
+    /// and `depth` (`UNDEFINED`: none). Viewports, scissors, the stencil
+    /// reference and blend constants are dynamic, and the topology too
+    /// (within the state's topology type) without a mesh stage.
+    pub(crate) fn create_title_graphics(
+        &self,
+        stages: &[(vk::ShaderStageFlags, vk::ShaderModule)],
+        layout: vk::PipelineLayout,
+        state: &GraphicsState,
+        colors: &[vk::Format],
+        depth: vk::Format,
+    ) -> Result<vk::Pipeline, vk::Result> {
+        let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> = stages
+            .iter()
+            .map(|&(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"))
+            .collect();
+        let mesh = stages.iter().any(|(s, _)| s.contains(vk::ShaderStageFlags::MESH_EXT));
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let topology = match state.topology {
+            1 => vk::PrimitiveTopology::POINT_LIST,
+            2 => vk::PrimitiveTopology::LINE_LIST,
+            4 => vk::PrimitiveTopology::PATCH_LIST,
+            _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+        };
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        let viewport = vk::PipelineViewportStateCreateInfo::default();
+        let r = &state.raster;
+        let bias = r[3] != 0 || f32::from_bits(r[5]) != 0.0;
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(if r[0] == 2 { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+            .cull_mode(match r[1] {
+                2 => vk::CullModeFlags::FRONT,
+                3 => vk::CullModeFlags::BACK,
+                _ => vk::CullModeFlags::NONE,
+            })
+            .front_face(if r[2] != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
+            .depth_clamp_enable(r[6] == 0)
+            .depth_bias_enable(bias)
+            .depth_bias_constant_factor(r[3] as i32 as f32)
+            .depth_bias_clamp(f32::from_bits(r[4]))
+            .depth_bias_slope_factor(f32::from_bits(r[5]))
+            .line_width(1.0);
+        let samples = vk::SampleCountFlags::from_raw(state.samples.clamp(1, 64).next_power_of_two());
+        let masks = [state.sample_mask];
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(samples)
+            .sample_mask(&masks)
+            .alpha_to_coverage_enable(state.blend[0] != 0);
+        let d = &state.depth;
+        let face = |at: usize| {
+            vk::StencilOpState::default()
+                .fail_op(stencil_op(d[at]))
+                .depth_fail_op(stencil_op(d[at + 1]))
+                .pass_op(stencil_op(d[at + 2]))
+                .compare_op(compare_op(d[at + 3]))
+                .compare_mask(d[4] & 0xFF)
+                .write_mask((d[4] >> 8) & 0xFF)
+        };
+        let has_depth = depth != vk::Format::UNDEFINED;
+        let has_stencil = matches!(depth, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT);
+        let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(has_depth && d[0] != 0)
+            .depth_write_enable(has_depth && d[0] != 0 && d[1] != 0)
+            .depth_compare_op(compare_op(d[2]))
+            .stencil_test_enable(has_stencil && d[3] != 0)
+            .front(face(5))
+            .back(face(9))
+            .depth_bounds_test_enable(has_depth && d[13] != 0)
+            .min_depth_bounds(0.0)
+            .max_depth_bounds(1.0);
+        let attachments: Vec<vk::PipelineColorBlendAttachmentState> = (0..colors.len()).map(|rt| blend_attachment(state, rt)).collect();
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let mut dynamic_states = vec![
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
+        if !mesh {
+            dynamic_states.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+        }
+        if has_depth && d[13] != 0 {
+            dynamic_states.push(vk::DynamicState::DEPTH_BOUNDS);
+        }
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let stencil = if has_stencil { depth } else { vk::Format::UNDEFINED };
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(colors)
+            .depth_attachment_format(depth)
+            .stencil_attachment_format(stencil);
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&infos)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_state)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .push_next(&mut rendering);
+        if !mesh {
+            info = info.vertex_input_state(&vertex_input).input_assembly_state(&input_assembly);
+        }
+        // SAFETY: `info` and what it points to outlive the call.
+        match unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) } {
+            Ok(mut handles) => Ok(handles.remove(0)),
+            Err((partial, error)) => {
+                // SAFETY: handles the call made and nothing else holds.
+                unsafe {
+                    for handle in partial {
+                        self.device.destroy_pipeline(handle, None);
+                    }
+                }
+                Err(error)
             }
         }
     }

@@ -109,6 +109,20 @@ pub fn format(dxgi: u32) -> Option<vk::Format> {
     })
 }
 
+/// The depth format an image of (typeless) `format` with the depth-stencil
+/// flag is made in: 32-bit as 32-bit float depth, 16-bit as 16-bit depth,
+/// 24-bit depth with stencil as 32-bit float depth with stencil (what
+/// every card has; AMD's have no 24-bit depth).
+pub fn depth_format(format: vk::Format) -> vk::Format {
+    use vk::Format as F;
+    match format {
+        F::R32_SFLOAT | F::R32_UINT | F::R32_SINT | F::D32_SFLOAT => F::D32_SFLOAT,
+        F::R16_SFLOAT | F::R16_UNORM | F::R16_UINT | F::R16_SINT | F::D16_UNORM => F::D16_UNORM,
+        F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT | F::R32G32_SFLOAT | F::R32G32_UINT => F::D32_SFLOAT_S8_UINT,
+        other => other,
+    }
+}
+
 /// The aspects an image of `format` has.
 pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     match format {
@@ -152,6 +166,7 @@ pub fn image_spec(d: &Desc) -> Result<ImageSpec, SpecError> {
         return Err(SpecError::Multisampled(d.samples));
     }
     let format = format(d.format).ok_or(SpecError::UnknownFormat(d.format))?;
+    let format = if d.flags & FLAG_DEPTH_STENCIL != 0 { depth_format(format) } else { format };
     let three_d = d.dimension == 4;
     let layers = if three_d {
         1

@@ -75,7 +75,33 @@ struct Exec {
     /// The submission's last dispatches: hash, groups, the root addresses
     /// bound (by root slot), for the error if it fails.
     last: Vec<String>,
+    /// `VK_EXT_mesh_shader`'s commands, with the extension.
+    mesh: Option<ash::ext::mesh_shader::Device>,
 }
+
+/// The graphics state a list set, as draws use it.
+#[derive(Default)]
+struct DrawState {
+    rtvs: Vec<u64>,
+    dsv: u64,
+    viewports: Vec<[f32; 6]>,
+    scissors: Vec<[i32; 4]>,
+    /// `D3D_PRIMITIVE_TOPOLOGY`.
+    topology: u32,
+    /// Address, bytes, `DXGI_FORMAT`.
+    index: (u64, u32, u32),
+}
+
+/// What a draw draws.
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
+    Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
+    Mesh { x: u32 },
+}
+
+/// The render scope open in a command buffer: its targets.
+type Open = (Vec<u64>, u64);
 
 /// A root argument, as the list set it.
 #[derive(Clone, Debug, Default)]
@@ -90,6 +116,8 @@ struct Stats {
     submissions: u64,
     /// Dispatches run on the card.
     dispatched: u64,
+    /// Draws and mesh dispatches run on the card.
+    drawn: u64,
     clears: u64,
     copies: u64,
     /// Recorded but not run: draws, dispatches.
@@ -158,7 +186,244 @@ impl Exec {
             pool,
             ran: Vec::new(),
             last: Vec::new(),
+            mesh: gpu.mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
         }
+    }
+
+    /// Ends the render scope `open`, if one is.
+    fn end_rendering(&self, buffer: vk::CommandBuffer, open: &mut Option<Open>) {
+        if open.take().is_some() {
+            // SAFETY: recording, inside the scope begun.
+            unsafe { self.gpu.device.cmd_end_rendering(buffer) };
+        }
+    }
+
+    /// The view a draw renders to through the target view `tv`: the view,
+    /// its format, and the mip's width and height; `None` if the resource
+    /// cannot be one (no image, not made for it, a 3D image).
+    fn attachment(&mut self, buffer: vk::CommandBuffer, tv: crate::descriptor::TargetView) -> Option<(vk::ImageView, vk::Format, u32, u32)> {
+        let gpu = self.gpu;
+        let image = self.image(tv.resource)?;
+        let wanted = if tv.depth { vk_resource::FLAG_DEPTH_STENCIL } else { vk_resource::FLAG_RENDER_TARGET };
+        if image.desc.flags & wanted == 0 || image.extent.depth > 1 || tv.depth == (image.aspect == vk::ImageAspectFlags::COLOR) {
+            return None;
+        }
+        Self::prepare(&gpu.device, buffer, image);
+        let format = match vk_resource::format(tv.format) {
+            Some(f) if !tv.depth && tv.format != 0 && texel_bytes(f) == texel_bytes(image.format) => f,
+            _ => image.format,
+        };
+        let mip = tv.mip.min(image.mips - 1);
+        let layer = tv.layer.min(image.layers - 1);
+        let (handle, aspect) = (image.handle(), image.aspect);
+        let (width, height) = ((image.extent.width >> mip).max(1), (image.extent.height >> mip).max(1));
+        let key = (ash::vk::Handle::as_raw(handle) as usize | 1 << 62, format, mip, layer);
+        if let Some(&v) = self.views.get(&key) {
+            return Some((v, format, width, height));
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(1));
+        // SAFETY: plain creation over our image.
+        let view = unsafe { gpu.device.create_image_view(&info, None) }.ok()?;
+        self.views.insert(key, view);
+        Some((view, format, width, height))
+    }
+
+    /// Records a draw (or mesh dispatch) of the title's graphics `pipeline`
+    /// with the root arguments `roots`, the heaps `heaps` and the state
+    /// `st`, in a render scope over the targets (`open`, begun or kept);
+    /// `false` if it cannot run yet.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        pipeline: usize,
+        roots: &HashMap<u32, Root>,
+        heaps: &[usize],
+        st: &DrawState,
+        open: &mut Option<Open>,
+        call: Call,
+    ) -> bool {
+        use victory_shader::RootType;
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_DRAW").is_some_and(|v| v == "0")) {
+            return false;
+        }
+        let Some(g) = crate::vk_title::graphics(pipeline) else { return false };
+        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. }) {
+            return false;
+        }
+        let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
+        if view_heap.is_none() && g.stages.iter().any(|s| s.host.user_data.iter().any(|u| matches!(u.root, RootType::Table))) {
+            return false;
+        }
+        let gpu = self.gpu;
+        let key = (st.rtvs.clone(), st.dsv);
+        if open.as_ref() != Some(&key) {
+            self.end_rendering(buffer, open);
+        }
+        // The targets (made ready outside a render scope).
+        let mut colors = Vec::new();
+        let mut color_views = Vec::new();
+        let (mut width, mut height) = (u32::MAX, u32::MAX);
+        for &h in &st.rtvs {
+            match crate::descriptor::target_view(h).filter(|t| !t.depth).and_then(|t| self.attachment(buffer, t)) {
+                Some((view, format, w, hh)) => {
+                    colors.push(format);
+                    color_views.push(view);
+                    (width, height) = (width.min(w), height.min(hh));
+                }
+                None => {
+                    colors.push(vk::Format::UNDEFINED);
+                    color_views.push(vk::ImageView::null());
+                }
+            }
+        }
+        let depth = crate::descriptor::target_view(st.dsv).filter(|t| t.depth).and_then(|t| self.attachment(buffer, t));
+        if let Some((_, _, w, hh)) = depth {
+            (width, height) = (width.min(w), height.min(hh));
+        }
+        if width == u32::MAX {
+            return false;
+        }
+        let depth_format = depth.map_or(vk::Format::UNDEFINED, |d| d.1);
+        let Some(vk_pipeline) = g.pipeline(gpu, &colors, depth_format) else { return false };
+        let device = &gpu.device;
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
+        if open.is_none() {
+            let attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color_views
+                .iter()
+                .map(|&v| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(v)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                })
+                .collect();
+            let depth_attachment = depth.map(|(v, ..)| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(v)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+            });
+            let stencil = vk_resource::aspects(depth_format).contains(vk::ImageAspectFlags::STENCIL);
+            let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments);
+            if let Some(d) = depth_attachment.as_ref() {
+                info = info.depth_attachment(d);
+                if stencil {
+                    info = info.stencil_attachment(d);
+                }
+            }
+            // SAFETY: recording; the views are alive and in GENERAL.
+            unsafe { device.cmd_begin_rendering(buffer, &info) };
+            *open = Some(key);
+        }
+        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
+        bindings.update(heaps, &mut memory, self);
+        // Each stage's user data at its place in the push constants.
+        let mut push = vec![0u32; g.user_data_dwords as usize];
+        let mut biased = Vec::new();
+        for stage in &g.stages {
+            let words = user_words(&stage.host, roots, heaps, view_heap.as_ref(), bindings.views());
+            let at = stage.push_offset as usize;
+            push[at..at + words.len()].copy_from_slice(&words);
+            biased.extend(biased_slots(&stage.host));
+        }
+        let mut sets = Vec::new();
+        let set0_layout = g.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
+        if let Some(layout) = set0_layout {
+            let Some(set) = root_set(gpu, self.pool, layout, &g.plan, &g.root_input(), &biased, roots, &mut memory, &bindings) else {
+                self.memory = Some(memory);
+                self.bindings = Some(bindings);
+                return false;
+            };
+            sets.push(set);
+        }
+        sets.extend([bindings.resources, bindings.samplers]);
+        if let Some(statics) = &g.statics {
+            let layouts = [statics.layout];
+            // SAFETY: as above; immutable samplers need no writes.
+            if let Ok(set) = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) } {
+                sets.push(set[0]);
+            }
+        }
+        // D3D's viewports, flipped: Vulkan's framebuffer y goes down from
+        // NDC -1, D3D's from +1.
+        let viewports: Vec<vk::Viewport> = if st.viewports.is_empty() {
+            vec![vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]
+        } else {
+            st.viewports
+                .iter()
+                .map(|v| vk::Viewport { x: v[0], y: v[1] + v[3], width: v[2], height: -v[3], min_depth: v[4], max_depth: v[5] })
+                .collect()
+        };
+        let scissors: Vec<vk::Rect2D> = (0..viewports.len())
+            .map(|i| match st.scissors.get(i) {
+                Some(r) => vk::Rect2D {
+                    offset: vk::Offset2D { x: r[0].max(0), y: r[1].max(0) },
+                    extent: vk::Extent2D { width: (r[2] - r[0].max(0)).max(0) as u32, height: (r[3] - r[1].max(0)).max(0) as u32 },
+                },
+                None => area,
+            })
+            .collect();
+        let mut index = None;
+        if let Call::Indexed { .. } = call {
+            let (address, size, format) = st.index;
+            let (kind, bytes) = if format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
+            match memory.buffer(address, u64::from(size)) {
+                Some((b, offset, _)) if offset % bytes == 0 => index = Some((b, offset, kind)),
+                _ => {
+                    self.memory = Some(memory);
+                    self.bindings = Some(bindings);
+                    return false;
+                }
+            }
+        }
+        // SAFETY: recording in a render scope; the pipeline, layout and sets match.
+        unsafe {
+            device.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::GRAPHICS, vk_pipeline);
+            device.cmd_bind_descriptor_sets(buffer, vk::PipelineBindPoint::GRAPHICS, g.layout.pipeline_layout, 0, &sets, &[]);
+            if let Some(range) = g.layout.push {
+                let words = push.len().min((range.size / 4) as usize);
+                if words > 0 {
+                    let bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), words * 4);
+                    device.cmd_push_constants(buffer, g.layout.pipeline_layout, range.stage_flags, 0, bytes);
+                }
+            }
+            device.cmd_set_viewport_with_count(buffer, &viewports);
+            device.cmd_set_scissor_with_count(buffer, &scissors);
+            device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+            device.cmd_set_blend_constants(buffer, &[1.0; 4]);
+            if !g.mesh {
+                device.cmd_set_primitive_topology(buffer, topology(st.topology));
+            }
+            match call {
+                Call::Draw { vertices, instances, first, first_instance } => device.cmd_draw(buffer, vertices, instances, first, first_instance),
+                Call::Indexed { indices, instances, first, base, first_instance } => {
+                    if let Some((b, offset, kind)) = index {
+                        device.cmd_bind_index_buffer(buffer, b, offset, kind);
+                        device.cmd_draw_indexed(buffer, indices, instances, first, base, first_instance);
+                    }
+                }
+                Call::Mesh { x } => {
+                    if let Some(mesh) = &self.mesh {
+                        mesh.cmd_draw_mesh_tasks(buffer, x.min(1 << 22), 1, 1);
+                    }
+                }
+            }
+        }
+        self.memory = Some(memory);
+        self.bindings = Some(bindings);
+        self.stats.drawn += 1;
+        if !self.ran.contains(&g.hash) && self.ran.len() < 32 {
+            self.ran.push(g.hash.clone());
+        }
+        true
     }
 
     /// Records a dispatch of the title's compute `pipeline` with the root
@@ -184,100 +449,23 @@ impl Exec {
         let gpu = self.gpu;
         let device = &gpu.device;
         let host = &compute.host;
-        // The user data: each dword from the root argument that fills it.
-        let mut user = vec![0u32; host.user_data_dwords() as usize];
-        for u in &host.user_data {
-            let Some(at) = user.get_mut(u.index as usize) else { continue };
-            let root = roots.get(&u32::from(u.slot));
-            *at = match u.root {
-                RootType::Constants => root.and_then(|r| r.constants.get(u.dword as usize)).copied().unwrap_or(0),
-                // A table outside the bound heaps reads slot 0, never past the arrays.
-                RootType::Table => root.map_or(0, |r| {
-                    let bound = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
-                        let step = if h.samplers { 16 } else { 32 };
-                        (h.start..h.start + u64::from(h.count) * step).contains(&r.table)
-                    });
-                    bound.map_or(0, |h| (r.table - h.start) as u32)
-                }),
-                RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
-                RootType::Other(kind) => host_word(kind, root, u.dword, view_heap.as_ref(), bindings.views()),
-                _ => 0,
-            };
-        }
-        // Root views the shader reads through a view that begins on 16
-        // bytes, adding the difference (`USER_VIEW_BIAS`).
-        let biased: Vec<u8> = host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)).map(|u| u.slot).collect();
+        let user = user_words(host, roots, heaps, view_heap.as_ref(), bindings.views());
+        let biased = biased_slots(host);
         // Set 0: the root views, over imported title memory.
         let set0_layout = compute.pipeline.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
         let mut sets = Vec::new();
         if let Some(layout) = set0_layout {
-            let layouts = [layout];
-            // SAFETY: the pool is ours; reset after the submission.
-            let Ok(set) = (unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) }) else {
+            let input = crate::vk_root::HostRootInput {
+                user_data_dwords: host.user_data_dwords(),
+                root_cbvs: &host.root_cbvs,
+                root_srvs: &host.root_srvs,
+                root_uavs: &host.root_uavs,
+            };
+            let Some(set) = root_set(gpu, self.pool, layout, &compute.pipeline.plan, &input, &biased, roots, &mut memory, &bindings) else {
                 self.memory = Some(memory);
                 self.bindings = Some(bindings);
                 return false;
             };
-            let set = set[0];
-            let (_, root_bindings) = crate::vk_root::host_root(
-                &crate::vk_root::HostRootInput {
-                    user_data_dwords: host.user_data_dwords(),
-                    root_cbvs: &host.root_cbvs,
-                    root_srvs: &host.root_srvs,
-                    root_uavs: &host.root_uavs,
-                },
-                victory_shader::emit::USER_DATA_SPACE,
-                victory_shader::emit::ROOT_CBV_SPACE,
-                crate::vk_root::Visibility::All,
-            );
-            let mapped = crate::vk_root::map_bindings(&compute.pipeline.plan, &root_bindings);
-            let mut infos = Vec::new();
-            // SAFETY: a plain query.
-            let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
-            let align = |uniform: bool| {
-                if uniform { limits.min_uniform_buffer_offset_alignment } else { limits.min_storage_buffer_offset_alignment }.max(1)
-            };
-            let null = vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
-            for m in &mapped {
-                let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else { continue };
-                let uniform = m.class == crate::vk_root::RangeKind::Cbv;
-                let srv = m.class == crate::vk_root::RangeKind::Srv;
-                // Ours, not the title's: the strides table.
-                if srv && (m.register == u32::from(SLOT_STRIDES) || m.register == u32::from(SLOT_TABLE_STRIDES)) {
-                    match bindings.strides() {
-                        Some((buffer, range)) => infos.push((binding, false, vk::DescriptorBufferInfo { buffer, offset: 0, range })),
-                        None if gpu.null_descriptors => infos.push((binding, false, null)),
-                        None => {}
-                    }
-                    continue;
-                }
-                let address = roots.get(&m.register).map_or(0, |r| r.address);
-                let bias = if !uniform && biased.contains(&(m.register as u8)) { address & 15 } else { 0 };
-                let info = match memory.buffer(address - bias, 16) {
-                    Some((b, offset, available)) if offset % align(uniform) == 0 => {
-                        vk::DescriptorBufferInfo { buffer: b, offset, range: available.min(if uniform { 65536 } else { u64::from(limits.max_storage_buffer_range) }) }
-                    }
-                    Some(_) => {
-                        once_misaligned(address, uniform);
-                        if gpu.null_descriptors { null } else { continue }
-                    }
-                    None if gpu.null_descriptors => null,
-                    None => continue,
-                };
-                infos.push((binding, uniform, info));
-            }
-            let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
-                .iter()
-                .map(|(binding, uniform, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(*binding)
-                        .descriptor_type(if *uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
-                        .buffer_info(std::slice::from_ref(info))
-                })
-                .collect();
-            // SAFETY: a fresh set; the buffers are alive.
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
             sets.push(set);
         }
         sets.extend([bindings.resources, bindings.samplers]);
@@ -393,9 +581,20 @@ impl Exec {
         let buffer = commands.buffer;
         let mut work = false;
         let mut compute_pipeline = 0usize;
+        let mut graphics_pipeline = 0usize;
         let mut roots: HashMap<u32, Root> = HashMap::new();
+        let mut graphics_roots: HashMap<u32, Root> = HashMap::new();
         let mut heaps: Vec<usize> = Vec::new();
+        let mut st = DrawState::default();
+        let mut open: Option<Open> = None;
         for cmd in cmds {
+            // Work outside draws ends the render scope.
+            if matches!(
+                cmd,
+                Cmd::ClearRtv { .. } | Cmd::ClearDsv { .. } | Cmd::CopyResource { .. } | Cmd::CopyTexture { .. } | Cmd::Barrier | Cmd::Dispatch { .. }
+            ) {
+                self.end_rendering(buffer, &mut open);
+            }
             match cmd {
                 Cmd::ClearRtv { handle, color } => {
                     let Some(view) = crate::descriptor::target_view(*handle) else { continue };
@@ -480,7 +679,31 @@ impl Exec {
                         device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&barrier));
                     }
                 }
-                Cmd::Pipeline(p) => compute_pipeline = *p,
+                Cmd::Pipeline(p) => {
+                    if crate::vk_title::compute(*p).is_none() && crate::pipeline::graphics_state(*p).is_some() {
+                        graphics_pipeline = *p;
+                    } else {
+                        compute_pipeline = *p;
+                    }
+                }
+                Cmd::Constants { compute: false, slot, offset, values } => {
+                    let c = &mut graphics_roots.entry(*slot).or_default().constants;
+                    let end = *offset as usize + values.len();
+                    if c.len() < end {
+                        c.resize(end, 0);
+                    }
+                    c[*offset as usize..end].copy_from_slice(values);
+                }
+                Cmd::Table { compute: false, slot, handle } => graphics_roots.entry(*slot).or_default().table = *handle,
+                Cmd::View { compute: false, slot, address } => graphics_roots.entry(*slot).or_default().address = *address,
+                Cmd::Targets { rtvs, dsv } => {
+                    st.rtvs.clone_from(rtvs);
+                    st.dsv = *dsv;
+                }
+                Cmd::Viewports(v) => st.viewports.clone_from(v),
+                Cmd::Scissors(r) => st.scissors.clone_from(r),
+                Cmd::Topology(t) => st.topology = *t,
+                Cmd::IndexBuffer { address, size, format } => st.index = (*address, *size, *format),
                 Cmd::Heaps(h) => heaps.clone_from(h),
                 Cmd::Constants { compute: true, slot, offset, values } => {
                     let c = &mut roots.entry(*slot).or_default().constants;
@@ -500,11 +723,23 @@ impl Exec {
                     }
                 }
                 Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
-                    self.stats.not_run += 1;
+                    let call = match *cmd {
+                        Cmd::Draw { vertices, instances, first, first_instance } => Call::Draw { vertices, instances, first, first_instance },
+                        Cmd::DrawIndexed { indices, instances, first, base, first_instance } => {
+                            Call::Indexed { indices, instances, first, base, first_instance }
+                        }
+                        Cmd::DispatchMesh { x } => Call::Mesh { x },
+                        _ => unreachable!(),
+                    };
+                    if self.draw(buffer, graphics_pipeline, &graphics_roots, &heaps, &st, &mut open, call) {
+                        work = true;
+                    } else {
+                        self.stats.not_run += 1;
+                    }
                 }
-                _ => {}
             }
         }
+        self.end_rendering(buffer, &mut open);
         // SAFETY: recording since creation.
         unsafe { commands.end()? };
         if work {
@@ -520,6 +755,7 @@ impl Exec {
                 clears = self.stats.clears,
                 copies = self.stats.copies,
                 dispatched = self.stats.dispatched,
+                drawn = self.stats.drawn,
                 not_run = self.stats.not_run,
                 imported_mib = self.memory.as_ref().map_or(0, |m| m.imported_bytes() >> 20),
                 clear_colors = ?self.stats.colors,
@@ -737,6 +973,137 @@ fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
 }
 
+/// The user data of `host`: each dword from the root argument that fills it.
+fn user_words(
+    host: &victory_shader::emit::HostShader,
+    roots: &HashMap<u32, Root>,
+    heaps: &[usize],
+    view_heap: Option<&crate::descriptor::VisibleHeap>,
+    views: u32,
+) -> Vec<u32> {
+    use victory_shader::RootType;
+    let mut user = vec![0u32; host.user_data_dwords() as usize];
+    for u in &host.user_data {
+        let Some(at) = user.get_mut(u.index as usize) else { continue };
+        let root = roots.get(&u32::from(u.slot));
+        *at = match u.root {
+            RootType::Constants => root.and_then(|r| r.constants.get(u.dword as usize)).copied().unwrap_or(0),
+            // A table outside the bound heaps reads slot 0, never past the arrays.
+            RootType::Table => root.map_or(0, |r| {
+                let bound = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
+                    let step = if h.samplers { 16 } else { 32 };
+                    (h.start..h.start + u64::from(h.count) * step).contains(&r.table)
+                });
+                bound.map_or(0, |h| (r.table - h.start) as u32)
+            }),
+            RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
+            RootType::Other(kind) => host_word(kind, root, u.dword, view_heap, views),
+            _ => 0,
+        };
+    }
+    user
+}
+
+/// Root views `host` reads through a view that begins on 16 bytes, adding
+/// the difference (`USER_VIEW_BIAS`).
+fn biased_slots(host: &victory_shader::emit::HostShader) -> Vec<u8> {
+    host.user_data.iter().filter(|u| u.root == victory_shader::RootType::Other(USER_VIEW_BIAS)).map(|u| u.slot).collect()
+}
+
+/// Set 0 of a pipeline of `plan` (`layout`): the root views `input` names,
+/// over imported title memory, from `roots`; `None` if the pool is full.
+#[allow(clippy::too_many_arguments)]
+fn root_set(
+    gpu: &Gpu,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    plan: &crate::vk_root::Plan,
+    input: &crate::vk_root::HostRootInput<'_>,
+    biased: &[u8],
+    roots: &HashMap<u32, Root>,
+    memory: &mut TitleMemory,
+    bindings: &Bindings,
+) -> Option<vk::DescriptorSet> {
+    let device = &gpu.device;
+    let layouts = [layout];
+    // SAFETY: the pool is ours; reset after the submission.
+    let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)) }.ok()?[0];
+    let (_, root_bindings) = crate::vk_root::host_root(
+        input,
+        victory_shader::emit::USER_DATA_SPACE,
+        victory_shader::emit::ROOT_CBV_SPACE,
+        crate::vk_root::Visibility::All,
+    );
+    let mapped = crate::vk_root::map_bindings(plan, &root_bindings);
+    let mut infos = Vec::new();
+    // SAFETY: a plain query.
+    let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+    let align = |uniform: bool| {
+        if uniform { limits.min_uniform_buffer_offset_alignment } else { limits.min_storage_buffer_offset_alignment }.max(1)
+    };
+    let null = vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
+    for m in &mapped {
+        let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else { continue };
+        let uniform = m.class == crate::vk_root::RangeKind::Cbv;
+        let srv = m.class == crate::vk_root::RangeKind::Srv;
+        // Ours, not the title's: the strides table.
+        if srv && (m.register == u32::from(SLOT_STRIDES) || m.register == u32::from(SLOT_TABLE_STRIDES)) {
+            match bindings.strides() {
+                Some((buffer, range)) => infos.push((binding, false, vk::DescriptorBufferInfo { buffer, offset: 0, range })),
+                None if gpu.null_descriptors => infos.push((binding, false, null)),
+                None => {}
+            }
+            continue;
+        }
+        let address = roots.get(&m.register).map_or(0, |r| r.address);
+        let bias = if !uniform && biased.contains(&(m.register as u8)) { address & 15 } else { 0 };
+        let info = match memory.buffer(address - bias, 16) {
+            Some((b, offset, available)) if offset % align(uniform) == 0 => vk::DescriptorBufferInfo {
+                buffer: b,
+                offset,
+                range: available.min(if uniform { 65536 } else { u64::from(limits.max_storage_buffer_range) }),
+            },
+            Some(_) => {
+                once_misaligned(address, uniform);
+                if gpu.null_descriptors { null } else { continue }
+            }
+            None if gpu.null_descriptors => null,
+            None => continue,
+        };
+        infos.push((binding, uniform, info));
+    }
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
+        .iter()
+        .map(|(binding, uniform, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(*binding)
+                .descriptor_type(if *uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                .buffer_info(std::slice::from_ref(info))
+        })
+        .collect();
+    // SAFETY: a fresh set; the buffers are alive.
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    Some(set)
+}
+
+/// `D3D_PRIMITIVE_TOPOLOGY` as a Vulkan topology.
+fn topology(d3d: u32) -> vk::PrimitiveTopology {
+    use vk::PrimitiveTopology as T;
+    match d3d {
+        1 => T::POINT_LIST,
+        2 => T::LINE_LIST,
+        3 => T::LINE_STRIP,
+        5 => T::TRIANGLE_STRIP,
+        10 => T::LINE_LIST_WITH_ADJACENCY,
+        11 => T::LINE_STRIP_WITH_ADJACENCY,
+        12 => T::TRIANGLE_LIST_WITH_ADJACENCY,
+        13 => T::TRIANGLE_STRIP_WITH_ADJACENCY,
+        33..=64 => T::PATCH_LIST,
+        _ => T::TRIANGLE_LIST,
+    }
+}
+
 /// A user-data dword the host computes (`RootType::Other(kind)`), from the
 /// root argument of its slot.
 fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crate::descriptor::VisibleHeap>, views: u32) -> u32 {
@@ -816,8 +1183,9 @@ impl Images for Exec {
         };
         // A view's format must be of the image's size class: another is the
         // image's own.
+        // Depth and stencil images are viewed in their own format.
         let format = match vk_resource::format(format) {
-            Some(f) if format != 0 && texel_bytes(f) == texel_bytes(own_format) => f,
+            Some(f) if format != 0 && own_aspect == vk::ImageAspectFlags::COLOR && texel_bytes(f) == texel_bytes(own_format) => f,
             _ => own_format,
         };
         // Storage needs the unordered-access flag (the image's usage) and a
