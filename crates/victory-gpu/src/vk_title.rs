@@ -111,6 +111,12 @@ impl Graphics {
 /// The graphics pipelines made, by the title's pipeline object.
 static GRAPHICS: Mutex<Option<HashMap<usize, Arc<Graphics>>>> = Mutex::new(None);
 
+/// Registers a graphics pipeline made elsewhere (tests).
+#[cfg(test)]
+pub(crate) fn register_graphics(pipeline: usize, graphics: Graphics) {
+    GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pipeline, Arc::new(graphics));
+}
+
 /// What the graphics pipeline for the title's `pipeline` is made from, if
 /// it is made.
 pub(crate) fn graphics(pipeline: usize) -> Option<Arc<Graphics>> {
@@ -255,7 +261,7 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
 /// previous stage's in the push constants; their immediate samplers one
 /// after another in the immediate samplers' set). The pipeline for the
 /// state's own target formats is made too, to find refusals early.
-fn make_graphics(
+pub(crate) fn make_graphics(
     gpu: &Gpu,
     api: &Api,
     stages: &[Arc<HostShader>],

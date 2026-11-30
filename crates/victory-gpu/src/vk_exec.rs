@@ -680,7 +680,9 @@ impl Exec {
                     }
                 }
                 Cmd::Pipeline(p) => {
-                    if crate::vk_title::compute(*p).is_none() && crate::pipeline::graphics_state(*p).is_some() {
+                    if crate::vk_title::graphics(*p).is_some()
+                        || (crate::vk_title::compute(*p).is_none() && crate::pipeline::graphics_state(*p).is_some())
+                    {
                         graphics_pipeline = *p;
                     } else {
                         compute_pipeline = *p;
@@ -1327,6 +1329,81 @@ mod tests {
         // SAFETY: the buffer's first 64 words; the card is done (waited for).
         let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
         assert_eq!(written, vec![7; 64]);
+    }
+
+    /// The translated program of `stage` with `io` that only ends (`s_endpgm`).
+    fn empty_program(stage: victory_shader::HwStage, io: victory_shader::native::StageIo) -> std::sync::Arc<victory_shader::emit::HostShader> {
+        use victory_shader::native::NativeProgram;
+        use victory_shader::{Container, ir, resource, structure};
+        let native = NativeProgram { stage, wave64: false, vgprs: 1, layout: vec![], used: vec![], io, code: 0xBF81_0000u32.to_le_bytes().to_vec() };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = victory_shader::io::raise(&p, &native).unwrap();
+        let mut container = b"DXBC".to_vec();
+        container.extend([0u8; 16]);
+        container.extend(1u32.to_le_bytes());
+        container.extend(32u32.to_le_bytes());
+        container.extend(0u32.to_le_bytes());
+        let c = Container::parse(&container).unwrap();
+        std::sync::Arc::new(victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap())
+    }
+
+    /// A graphics pipeline of console vertex and pixel programs, made as
+    /// the title's are, draws into a title render target: the render scope,
+    /// the pipeline for the target's format, the root sets, the draw.
+    #[test]
+    fn a_recorded_draw_runs_in_a_render_scope() {
+        use victory_shader::HwStage;
+        use victory_shader::emit::spirv::Api;
+        use victory_shader::native::StageIo;
+        let Some(gpu) = Gpu::headless() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let Ok(api) = Api::load() else {
+            eprintln!("no dxil-spirv; skipped");
+            return;
+        };
+        let mut exec = Exec::new(gpu);
+        if exec.memory.is_none() || exec.bindings.is_none() {
+            eprintln!("no host import or heap sets; skipped");
+            return;
+        }
+        let vs = empty_program(HwStage::Vs, StageIo::Vs { inputs: vec![], outputs: vec![] });
+        let ps = empty_program(HwStage::Ps, StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] });
+        let state = crate::pipeline::GraphicsState { targets: vec![28], depth: [0; 14], ..Default::default() };
+        // SAFETY: a plain query.
+        let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+        let made = crate::vk_title::make_graphics(
+            gpu,
+            &api,
+            &[vs, ps],
+            std::sync::Arc::new(state),
+            crate::vk_heap::layouts(gpu),
+            limits.max_push_constants_size,
+            "test-graphics",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let pipeline = 0x5eed_0002usize;
+        crate::vk_title::register_graphics(pipeline, made);
+
+        let texture = crate::resource::test_texture(4, 4, 28, vk_resource::FLAG_RENDER_TARGET);
+        let mut slot = vec![0u8; 128];
+        crate::descriptor::create_rtv(std::ptr::null(), texture, std::ptr::null(), slot.as_mut_ptr() as u64);
+        let handle = slot.as_ptr() as u64;
+        let draw = Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 };
+        exec.run(&[
+            Cmd::ClearRtv { handle, color: [0.0, 0.0, 1.0, 1.0] },
+            Cmd::Targets { rtvs: vec![handle], dsv: 0 },
+            Cmd::Pipeline(pipeline),
+            Cmd::Viewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
+            Cmd::Scissors(vec![[0, 0, 4, 4]]),
+            Cmd::Topology(4),
+            draw.clone(),
+            draw,
+            Cmd::Barrier,
+        ])
+        .unwrap();
+        assert_eq!((exec.stats.drawn, exec.stats.not_run), (2, 0));
     }
 
     /// A title render target, cleared through a recorded

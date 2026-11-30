@@ -166,16 +166,17 @@ fn view_count(limits: &vk::PhysicalDeviceDescriptorIndexingProperties<'_>) -> u3
 /// The heaps' layouts of the host's device, made once; `None` without the
 /// descriptor indexing features.
 pub fn layouts(gpu: &'static Gpu) -> Option<&'static HeapLayouts> {
-    static LAYOUTS: std::sync::OnceLock<Option<HeapLayouts>> = std::sync::OnceLock::new();
-    LAYOUTS
-        .get_or_init(|| match gpu.create_heap_layouts() {
-            Ok(layouts) => layouts,
-            Err(e) => {
-                tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
-                None
-            }
-        })
-        .as_ref()
+    // By device (one in a run; tests make several), made once each.
+    type Made = std::collections::HashMap<u64, Option<&'static HeapLayouts>>;
+    static LAYOUTS: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+    let mut all = LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(Made::new).entry(vk::Handle::as_raw(gpu.device.handle())).or_insert_with(|| match gpu.create_heap_layouts() {
+        Ok(layouts) => layouts.map(|l| &*Box::leak(Box::new(l))),
+        Err(e) => {
+            tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
+            None
+        }
+    })
 }
 
 impl Gpu {

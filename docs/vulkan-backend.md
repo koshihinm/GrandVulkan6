@@ -21,7 +21,16 @@ The log says:
   how many draws and dispatches were recorded but not run (yet).
 - `a title descriptor heap taken into the Vulkan heap sets`: a heap encoded whole
   the first time it is bound, with how long that took.
-- `VICTORY_VK_DISPATCH=0` leaves the title's dispatches out (if they misbehave).
+- `VICTORY_VK_DISPATCH=0` leaves the title's dispatches out, `VICTORY_VK_DRAW=0`
+  its draws and mesh dispatches (if they misbehave). `drawn=` in the submissions
+  line counts the draws that ran.
+- `a graphics pipeline was refused`: Vulkan refused a pipeline for the target
+  formats a draw renders to.
+- A lost device logs the pipelines the submission ran, its last dispatches, the
+  driver's fault report (`VK_EXT_device_fault`) and the title memory imported,
+  and writes up to four pipeline hashes to `vulkan-quarantine.txt`
+  (`VICTORY_VK_QUARANTINE`), which the next run leaves out. Delete the file to
+  run them again.
 - `the presented picture`: whether the texture the title presents has a Vulkan
   image (its size and format); with one, the window shows it.
 - `Vulkan pipelines (of those the title bound)`: as the title binds pipelines, how
