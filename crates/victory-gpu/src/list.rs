@@ -117,6 +117,8 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    /// What the list recorded since its reset (`crate::record`).
+    cmds: crate::record::Recording,
 }
 
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -124,6 +126,18 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 
 
+
+/// `this` list's recording.
+pub(crate) fn recording<'a>(this: This) -> Option<&'a crate::record::Recording> {
+    // SAFETY: the title passes one of our lists (or null).
+    unsafe { this.cast::<List>().as_ref() }.map(|l| &l.cmds)
+}
+
+/// What `this` list has recorded, for a submission (a list may be
+/// submitted again: its recording stays until it is reset).
+pub(crate) fn commands(this: This) -> Vec<crate::record::Cmd> {
+    recording(this).map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default()
+}
 
 thread_local! {
     /// The title's list the thread last recorded into.
@@ -235,6 +249,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        cmds: Default::default(),
     });
     let _ = pipeline;
     list
@@ -280,6 +295,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if let Some(cmds) = recording(this) {
+        cmds.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     crate::pipeline::bound(pipeline);
@@ -302,7 +320,10 @@ pub(crate) struct Barrier {
 
 
 /// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(_: This, _count: u32, _barriers: *const Barrier) -> u32 {
+extern "system" fn barrier(this: This, count: u32, _barriers: *const Barrier) -> u32 {
+    if count > 0 {
+        crate::record::record(this, crate::record::Cmd::Barrier);
+    }
     0
 }
 
@@ -325,7 +346,7 @@ extern "system" fn copy_buffer_region(
 
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    let _ = (this, dst, src);
+    crate::record::record(this, crate::record::Cmd::CopyResource { dst: dst as usize, src: src as usize });
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
@@ -354,7 +375,33 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    let _ = (this, dst, x, y, z, src, source_box);
+    // SAFETY: the title passes two locations (null is tolerated).
+    let (Some(dst), Some(src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+        return;
+    };
+    // shortcut: texture to texture only; copies from or to a buffer
+    // footprint (type 1) need title memory on the card.
+    if dst.kind != 0 || src.kind != 0 {
+        return;
+    }
+    // A subresource index is the first word of the location's union.
+    let sub = |l: &CopyLocation| {
+        // SAFETY: the union starts with the index for type 0.
+        unsafe { std::ptr::from_ref(&l.footprint).cast::<u32>().read_unaligned() }
+    };
+    // SAFETY: the title passes a box or null.
+    let area = unsafe { source_box.as_ref() }.copied();
+    crate::record::record(
+        this,
+        crate::record::Cmd::CopyTexture {
+            dst: dst.resource as usize,
+            dst_sub: sub(dst),
+            src: src.resource as usize,
+            src_sub: sub(src),
+            at: [x, y, z],
+            area,
+        },
+    );
 }
 
 
@@ -388,37 +435,6 @@ extern "system" fn resolve(
     let _ = (this, dst, dst_sub, src, src_sub, format);
 }
 
-#[repr(C)]
-pub(crate) struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-extern "system" fn clear_rtv(
-    this: This,
-    handle: u64,
-    color: *const [f32; 4],
-    count: u32,
-    rects: *const Rect,
-) {
-    let _ = (this, handle, color, count, rects);
-}
-
-/// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
-/// flags: 1 depth, 2 stencil.
-extern "system" fn clear_dsv(
-    this: This,
-    handle: u64,
-    flags: u32,
-    depth: f32,
-    stencil: u8,
-    count: u32,
-    rects: *const Rect,
-) {
-    let _ = (this, handle, flags, depth, stencil, count, rects);
-}
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
@@ -503,7 +519,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
-    let _ = this;
+    crate::record::record(this, crate::record::Cmd::Pipeline(pipeline as usize));
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
@@ -567,43 +583,23 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 extern "system" fn ignored_state(_: This) {}
 
 
-/// Without a host GPU every draw state call is ignored.
+/// The draw state calls, recorded (`crate::record`).
 mod state {
-    pub(super) use super::dispatch;
-    pub(super) use super::draw;
-    pub(super) use super::draw as draw_indexed;
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
+    pub(super) use crate::record::{
+        compute_constant, compute_constants, compute_table, compute_view, dispatch, dispatch_mesh, dispatch_mesh_x,
+        draw, draw_indexed, graphics_constant, graphics_constants, graphics_table, graphics_view, heaps,
+        index_buffer, scissors, targets, topology, viewports,
+    };
     pub(super) use super::ignored_state as blend_factor;
-    pub(super) use super::ignored_state as compute_constant;
-    pub(super) use super::ignored_state as compute_constants;
-    pub(super) use super::ignored_state as compute_table;
-    pub(super) use super::ignored_state as compute_view;
-    pub(super) use super::ignored_state as graphics_constant;
-    pub(super) use super::ignored_state as graphics_constants;
-    pub(super) use super::ignored_state as graphics_table;
-    pub(super) use super::ignored_state as graphics_view;
-    pub(super) use super::ignored_state as heaps;
-    pub(super) use super::ignored_state as index_buffer;
-    pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
-    pub(super) use super::ignored_state as targets;
-    pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
-    pub(super) use super::ignored_state as viewports;
 }
 
-fn count_draw() {
+pub(crate) fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Draws of the kinds the host does not run yet (indirect, mesh), and
-/// dispatches, counted per frame for the log.
-/// shortcut: dropped until their shaders translate (decision 0007).
-extern "system" fn draw(_: This) {
-    count_draw();
-}
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
@@ -646,11 +642,8 @@ extern "system" fn execute_indirect(
 }
 
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
+pub(crate) fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-extern "system" fn dispatch(_: This) {
-    count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -760,8 +753,9 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
-    let _ = (this, count);
+    if count > 0 {
+        crate::record::record(this, crate::record::Cmd::Barrier);
+    }
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -850,8 +844,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (47, state::index_buffer as *const ()),       // 0x178
     (48, state::vertex_buffers as *const ()),     // 0x180
     (50, state::targets as *const ()),            // 0x190
-    (51, clear_dsv as *const ()),                 // 0x198
-    (52, clear_rtv as *const ()),                 // 0x1a0
+    (51, crate::record::clear_dsv as *const ()),  // 0x198
+    (52, crate::record::clear_rtv as *const ()),  // 0x1a0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds

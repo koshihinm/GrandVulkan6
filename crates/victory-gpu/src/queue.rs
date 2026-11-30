@@ -3,7 +3,7 @@
 //! A present shows a frame through the host swap chain ([`crate::vk`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -138,10 +138,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     let _ = this;
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "command lists submitted; no host GPU runs them");
-    }
+    // SAFETY: the title passes `count` lists.
+    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    crate::vk_exec::execute(lists);
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -300,11 +299,20 @@ extern "system" fn present(
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
     }
-    let _ = (planes, plane_parameters);
-    // shortcut: nothing the title draws reaches the card yet, so the frame
-    // shown is the swap chain image cleared to black.
+    // The first plane's first resource is the picture.
+    // shortcut: one plane; an overlay plane (the interface, on Series S) is
+    // not composed over it yet.
+    // SAFETY: the title passes `planes` plane descriptions.
+    let first = if planes > 0 { unsafe { plane_parameters.as_ref() } } else { None };
+    let shown = first
+        .filter(|p| p.count > 0 && !p.resources.is_null())
+        // SAFETY: the plane lists `count` resources.
+        .and_then(|p| crate::vk_exec::presented(unsafe { *p.resources }));
+    if frame.is_power_of_two() {
+        tracing::info!(frame, shown = ?shown.map(|(_, size, format)| (size, format)), "the presented picture");
+    }
     if let Some(host) = crate::vk::host() {
-        host.present([0.0, 0.0, 0.0, 1.0]);
+        host.present_from(shown.map(|(image, size, _)| (image, size)), [0.0, 0.0, 0.0, 1.0]);
     }
     called.end();
     S_OK

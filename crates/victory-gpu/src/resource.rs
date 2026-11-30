@@ -840,6 +840,11 @@ struct Resource {
 // SAFETY: as above.
 
 
+/// A resource's description; `None` for null.
+pub(crate) fn describe(this: This) -> Option<ResourceDesc> {
+    (!this.is_null()).then(|| resource(this).desc)
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -1229,6 +1234,29 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+/// A committed 2D texture of `format`, one mip, with `flags`, for tests.
+#[cfg(test)]
+pub(crate) fn test_texture(width: u64, height: u32, format: u32, flags: u32) -> This {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
+    assert_eq!(hr, S_OK);
+    out
+}
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {

@@ -115,10 +115,56 @@ pub(crate) struct RtvRecord {
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
-impl RtvRecord {
+/// A render target or depth view, as a command uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetView {
+    pub(crate) resource: This,
+    /// `DXGI_FORMAT` of the view; 0: the resource's own.
+    pub(crate) format: u32,
+    pub(crate) mip: u32,
+    pub(crate) layer: u32,
+    pub(crate) depth: bool,
+}
 
-
-
+/// The render target or depth view recorded at `handle`, if one is.
+///
+/// The description is `D3D12_RENDER_TARGET_VIEW_DESC` (or the depth one):
+/// format, dimension, then the dimension's fields; for 2D (4) and 2D array
+/// (5) the mip, and for arrays the first slice.
+pub(crate) fn target_view(handle: u64) -> Option<TargetView> {
+    if handle == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; size_of::<RtvRecord>()];
+    if !crate::memory::read_into(handle as *const u8, &mut bytes) {
+        return None;
+    }
+    // SAFETY: as many bytes as the record has; any bit pattern is a record.
+    let record = unsafe { bytes.as_ptr().cast::<RtvRecord>().read_unaligned() };
+    let depth = match record.tag {
+        RTV_TAG => false,
+        DSV_TAG => true,
+        _ => return None,
+    };
+    if record.resource.is_null() {
+        return None;
+    }
+    let d = record.desc;
+    let (format, mip, layer) = if record.described == 0 {
+        (0, 0, 0)
+    } else if depth {
+        // `D3D12_DEPTH_STENCIL_VIEW_DESC`: format, dimension, flags, then the union.
+        match d[1] {
+            3 | 4 => (d[0], d[3], if d[1] == 4 { d[4] } else { 0 }),
+            _ => (d[0], 0, 0),
+        }
+    } else {
+        match d[1] {
+            4 | 5 => (d[0], d[2], if d[1] == 5 { d[3] } else { 0 }),
+            _ => (d[0], 0, 0),
+        }
+    };
+    Some(TargetView { resource: record.resource, format, mip, layer, depth })
 }
 
 /// Device method: records the view at `handle` (descriptor memory).

@@ -149,6 +149,12 @@ impl Host {
     /// (linear RGBA), is presented. Makes the window and the swap chain on
     /// first use, and the swap chain again when the window changes size.
     pub fn present(&self, color: [f32; 4]) {
+        self.present_from(None, color);
+    }
+
+    /// Shows `source` (an image of the title's, in `GENERAL`, with its size;
+    /// scaled to the window) or, without one, the window cleared to `color`.
+    pub fn present_from(&self, source: Option<(vk::Image, vk::Extent2D)>, color: [f32; 4]) {
         if !self.can_present.load(Ordering::Relaxed) || self.lost() {
             return;
         }
@@ -167,7 +173,7 @@ impl Host {
         let Some(p) = presenter.as_mut() else { return };
         #[cfg(windows)]
         window::pump();
-        if let Err(e) = p.show(self, color) {
+        if let Err(e) = p.show(self, source, color) {
             self.note("a present", e);
             if e != vk::Result::ERROR_DEVICE_LOST {
                 tracing::warn!("a present failed ({e:?})");
@@ -344,7 +350,7 @@ impl Presenter {
         Ok(())
     }
 
-    fn show(&mut self, host: &Host, color: [f32; 4]) -> Result<(), vk::Result> {
+    fn show(&mut self, host: &Host, source: Option<(vk::Image, vk::Extent2D)>, color: [f32; 4]) -> Result<(), vk::Result> {
         if self.stale {
             self.remake(host)?;
             if self.stale {
@@ -406,13 +412,48 @@ impl Presenter {
                     vk::AccessFlags::TRANSFER_WRITE,
                 )],
             );
-            device.cmd_clear_color_image(
-                frame.commands,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue { float32: color },
-                &[whole],
-            );
+            match source {
+                Some((from, size)) => {
+                    // What the title's work wrote is done before it is read.
+                    let ready = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                    device.cmd_pipeline_barrier(
+                        frame.commands,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &ready,
+                        &[],
+                        &[],
+                    );
+                    let layers = vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1);
+                    let corner = |w: u32, h: u32| vk::Offset3D { x: w as i32, y: h as i32, z: 1 };
+                    let region = vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .src_offsets([vk::Offset3D::default(), corner(size.width, size.height)])
+                        .dst_subresource(layers)
+                        .dst_offsets([vk::Offset3D::default(), corner(self.extent.width, self.extent.height)]);
+                    device.cmd_blit_image(
+                        frame.commands,
+                        from,
+                        vk::ImageLayout::GENERAL,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                        vk::Filter::LINEAR,
+                    );
+                }
+                None => device.cmd_clear_color_image(
+                    frame.commands,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: color },
+                    &[whole],
+                ),
+            }
             device.cmd_pipeline_barrier(
                 frame.commands,
                 vk::PipelineStageFlags::TRANSFER,

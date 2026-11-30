@@ -16,6 +16,11 @@ The log says:
 - `host Vulkan device ready`: the device, its memory, whether it can present and
   whether the bindless descriptor features are there (`bindless=true`).
 - `host swap chain ready`: the window's swap chain.
+- `Vulkan submissions`: what the title's submissions did on the card (clears,
+  copies, the clear colours seen), and how many draws and dispatches were
+  recorded but not run yet.
+- `the presented picture`: whether the texture the title presents has a Vulkan
+  image (its size and format); with one, the window shows it.
 - `Vulkan pipelines (of those the title bound)`: as the title binds pipelines, how
   many became Vulkan compute pipelines (`compute_made`), how many graphics
   pipelines had every stage converted to SPIR-V (`graphics_converted`), how many
@@ -56,6 +61,8 @@ to `dxil-spirv-c-shared.dll`, or name it in `VICTORY_DXIL_SPIRV`.
 | `victory-gpu/src/vk_memory.rs` | device memory in 64 MiB blocks with a free list, buffers and images, mapped upload and read-back buffers, staged uploads |
 | `victory-gpu/src/vk_resource.rs` | D3D12 formats, resource descriptions and states as Vulkan ones |
 | `victory-gpu/src/vk_heap.rs` | the title's view and sampler heaps as update-after-bind sets (one array per descriptor type), at sets 1 and 2 of every pipeline layout; the converter maps heap accesses there |
+| `victory-gpu/src/record.rs` | each list call kept as a command, in order, until the list is reset |
+| `victory-gpu/src/vk_exec.rs` | each `ExecuteCommandLists` as a Vulkan command buffer: title textures as images (in `GENERAL`), clears, texture copies, barriers; the presented texture's image for the window |
 | `victory-gpu/src/vk_title.rs` | the title's pipelines, at their first bind, translated, converted and made on a worker thread; the tally in the log |
 
 ## Tests
