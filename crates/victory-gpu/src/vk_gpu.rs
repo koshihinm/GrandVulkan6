@@ -43,6 +43,8 @@ pub struct Gpu {
     /// Whether buffer device addresses were enabled (each title memory
     /// import knows its range on the card, to match a fault's address).
     pub device_addresses: bool,
+    /// Whether `VK_EXT_mesh_shader` was enabled (task and mesh shaders).
+    pub mesh_shaders: bool,
 }
 
 // SAFETY: Vulkan handles are plain values and the dispatch tables are
@@ -82,7 +84,7 @@ pub(crate) fn has(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
 
 /// Whether the device offers every descriptor indexing feature the bindless
 /// heaps use.
-fn indexing_supported(f: &vk::PhysicalDeviceDescriptorIndexingFeatures<'_>) -> bool {
+fn indexing_supported(f: &vk::PhysicalDeviceVulkan12Features<'_>) -> bool {
     [
         f.runtime_descriptor_array,
         f.descriptor_binding_partially_bound,
@@ -162,91 +164,102 @@ impl Gpu {
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let name = properties.device_name_as_c_str().map_or_else(|_| "?".to_owned(), |n| n.to_string_lossy().into_owned());
 
-        let mut offered_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
-        let mut offered_13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut offered = vk::PhysicalDeviceFeatures2::default().push_next(&mut offered_indexing).push_next(&mut offered_13);
-        // SAFETY: as above; the chain lives through the call.
-        unsafe { instance.get_physical_device_features2(physical_device, &mut offered) };
-        if offered_13.dynamic_rendering != vk::TRUE || offered_13.synchronization2 != vk::TRUE {
-            return Err(GpuError::NoDevice);
-        }
-        let descriptor_indexing = indexing_supported(&offered_indexing);
+        // What the device offers, of the core features and those of the
+        // extensions used. Every core feature offered is enabled: converted
+        // shaders declare what they use (64- and 16-bit types, 16-bit
+        // storage, typed loads without a format, ...), and a shader using a
+        // feature the device was not made with is undefined.
         // SAFETY: as above.
         let available = unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .map_err(|e| GpuError::Vk("vkEnumerateDeviceExtensionProperties", e))?;
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let base = {
+            let mut offered = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut v11)
+                .push_next(&mut v12)
+                .push_next(&mut v13)
+                .push_next(&mut robust)
+                .push_next(&mut fault)
+                .push_next(&mut mesh);
+            // SAFETY: as above; the chain lives through the call.
+            unsafe { instance.get_physical_device_features2(physical_device, &mut offered) };
+            offered.features
+        };
+        if v13.dynamic_rendering != vk::TRUE || v13.synchronization2 != vk::TRUE {
+            return Err(GpuError::NoDevice);
+        }
+        let descriptor_indexing = indexing_supported(&v12);
         let swapchain = want_swapchain && has(&available, ash::khr::swapchain::NAME);
         let host_import = has(&available, ash::ext::external_memory_host::NAME);
-        let mut offered_robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-        let null_descriptors = has(&available, ash::ext::robustness2::NAME) && {
-            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut offered_robust);
-            // SAFETY: a plain query; the chain lives through the call.
-            unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
-            offered_robust.null_descriptor == vk::TRUE && offered_robust.robust_buffer_access2 == vk::TRUE
-        };
+        let null_descriptors = has(&available, ash::ext::robustness2::NAME)
+            && robust.null_descriptor == vk::TRUE
+            && robust.robust_buffer_access2 == vk::TRUE;
+        let device_fault = has(&available, ash::ext::device_fault::NAME) && fault.device_fault == vk::TRUE;
+        let device_addresses = v12.buffer_device_address == vk::TRUE;
+        let mesh_shaders = has(&available, ash::ext::mesh_shader::NAME) && mesh.mesh_shader == vk::TRUE && mesh.task_shader == vk::TRUE;
         let mut extensions: Vec<*const c_char> = Vec::new();
-        if swapchain {
-            extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        for (on, name) in [
+            (swapchain, ash::khr::swapchain::NAME),
+            (host_import, ash::ext::external_memory_host::NAME),
+            (null_descriptors, ash::ext::robustness2::NAME),
+            (device_fault, ash::ext::device_fault::NAME),
+            (mesh_shaders, ash::ext::mesh_shader::NAME),
+        ] {
+            if on {
+                extensions.push(name.as_ptr());
+            }
         }
-        if host_import {
-            extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
+        // The queried structures, unchained, as what is enabled: all that is
+        // offered but what needs something not enabled.
+        v11.p_next = std::ptr::null_mut();
+        v12.p_next = std::ptr::null_mut();
+        v13.p_next = std::ptr::null_mut();
+        robust.p_next = std::ptr::null_mut();
+        fault.p_next = std::ptr::null_mut();
+        mesh.p_next = std::ptr::null_mut();
+        robust.robust_image_access2 = vk::FALSE;
+        v11.protected_memory = vk::FALSE;
+        robust.null_descriptor = null_descriptors.into();
+        robust.robust_buffer_access2 = null_descriptors.into();
+        fault.device_fault_vendor_binary = vk::FALSE;
+        // Fragment shading rates are not enabled.
+        mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+        if !mesh_shaders {
+            mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         }
-        if null_descriptors {
-            extensions.push(ash::ext::robustness2::NAME.as_ptr());
-        }
-        let mut offered_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
-        let mut offered_address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
-        {
-            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut offered_fault).push_next(&mut offered_address);
-            // SAFETY: a plain query; the chain lives through the call.
-            unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
-        }
-        let device_fault = has(&available, ash::ext::device_fault::NAME) && offered_fault.device_fault == vk::TRUE;
-        let device_addresses = offered_address.buffer_device_address == vk::TRUE;
-        if device_fault {
-            extensions.push(ash::ext::device_fault::NAME.as_ptr());
-        }
-        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(device_fault);
-        let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(device_addresses);
-        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
-            .null_descriptor(null_descriptors)
-            .robust_buffer_access2(null_descriptors);
+        let mut base_features = base;
         // robustBufferAccess2 needs robustBufferAccess.
-        let base_features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(null_descriptors);
-
-        let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
-        if descriptor_indexing {
-            indexing = indexing
-                .runtime_descriptor_array(true)
-                .descriptor_binding_partially_bound(true)
-                .descriptor_binding_variable_descriptor_count(true)
-                .shader_sampled_image_array_non_uniform_indexing(true)
-                .shader_storage_image_array_non_uniform_indexing(true)
-                .shader_storage_buffer_array_non_uniform_indexing(true)
-                .shader_uniform_buffer_array_non_uniform_indexing(true)
-                .descriptor_binding_sampled_image_update_after_bind(true)
-                .descriptor_binding_storage_image_update_after_bind(true)
-                .descriptor_binding_storage_buffer_update_after_bind(true)
-                .descriptor_binding_uniform_buffer_update_after_bind(true);
-        }
-        let mut enabled_13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+        base_features.robust_buffer_access = null_descriptors.into();
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         // `push_next` takes the builder by value: keep what it returns.
-        let info = vk::DeviceCreateInfo::default()
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .enabled_features(&base_features)
-            .push_next(&mut indexing)
-            .push_next(&mut enabled_13)
-            .push_next(&mut robust)
-            .push_next(&mut fault)
-            .push_next(&mut address);
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        if null_descriptors {
+            info = info.push_next(&mut robust);
+        }
+        if device_fault {
+            info = info.push_next(&mut fault);
+        }
+        if mesh_shaders {
+            info = info.push_next(&mut mesh);
+        }
         // SAFETY: the description and what it points to live through the call.
         let device =
             unsafe { instance.create_device(physical_device, &info, None) }.map_err(|e| GpuError::Vk("vkCreateDevice", e))?;
         // SAFETY: the family and index were asked for at creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import, null_descriptors, device_fault, device_addresses })
+        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import, null_descriptors, device_fault, device_addresses, mesh_shaders })
     }
 
     /// Bytes of the device's own memory (the largest device-local heap).

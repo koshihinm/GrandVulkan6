@@ -55,6 +55,9 @@ pub fn host() -> Option<&'static Host> {
                 family = host.gpu.family,
                 presents = host.can_present.load(Ordering::Relaxed),
                 bindless = host.gpu.descriptor_indexing,
+                mesh_shaders = host.gpu.mesh_shaders,
+                null_descriptors = host.gpu.null_descriptors,
+                host_import = host.gpu.host_import,
                 "host Vulkan device ready"
             );
             Some(host)

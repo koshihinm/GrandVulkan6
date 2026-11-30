@@ -103,10 +103,82 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
+    /// A graphics pipeline's fixed-function state.
+    state: Option<Arc<GraphicsState>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// A graphics pipeline's fixed-function state, as the description's
+/// structures hold it (`D3D12_BLEND_DESC`, `D3D12_RASTERIZER_DESC`,
+/// `D3D12_DEPTH_STENCIL_DESC` words), for the host pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GraphicsState {
+    /// Alpha to coverage, independent blend, then eight targets of ten
+    /// words: blend on, logic op on, source, destination, op, alpha
+    /// source, destination, op, logic op, write mask.
+    pub(crate) blend: [u32; 82],
+    pub(crate) sample_mask: u32,
+    /// Fill, cull, front counter-clockwise, depth bias, bias clamp (f32),
+    /// slope-scaled bias (f32), depth clip, multisample, lines, forced
+    /// samples, conservative.
+    pub(crate) raster: [u32; 11],
+    /// Depth on, depth write mask, depth function, stencil on, read mask,
+    /// write mask, then front and back faces (fail, depth fail, pass,
+    /// function), then (depth-stencil 1) depth bounds.
+    pub(crate) depth: [u32; 14],
+    /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
+    pub(crate) topology: u32,
+    /// `DXGI_FORMAT`s of the render targets.
+    pub(crate) targets: Vec<u32>,
+    pub(crate) depth_format: u32,
+    pub(crate) samples: u32,
+}
+
+impl Default for GraphicsState {
+    /// The description's defaults (`CD3DX12_*_DESC(D3D12_DEFAULT)`).
+    fn default() -> Self {
+        let mut blend = [0; 82];
+        for rt in 0..8 {
+            // One, zero, add for both; all channels.
+            blend[2 + rt * 10..2 + rt * 10 + 10].copy_from_slice(&[0, 0, 2, 1, 1, 2, 1, 1, 4, 0xF]);
+        }
+        GraphicsState {
+            blend,
+            sample_mask: u32::MAX,
+            // Solid, back, clockwise, no bias, depth clip.
+            raster: [3, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            // Depth on, all, less; stencil off, masks 0xff, keep/always.
+            depth: [1, 1, 2, 0, 0xFF, 0xFF, 1, 1, 1, 8, 1, 1, 1, 8],
+            topology: 3,
+            targets: Vec::new(),
+            depth_format: 0,
+            samples: 1,
+        }
+    }
+}
+
+/// The fixed-function state of the title's graphics `pipeline`, if it is one.
+pub(crate) fn graphics_state(pipeline: usize) -> Option<Arc<GraphicsState>> {
+    if pipeline == 0 {
+        return None;
+    }
+    self::pipeline(pipeline as This).state.clone()
+}
+
+/// `n` words at `at`.
+///
+/// # Safety
+/// `at` must be readable for `n` words.
+unsafe fn words<const N: usize>(at: *const u8) -> [u32; N] {
+    let mut out = [0u32; N];
+    for (i, w) in out.iter_mut().enumerate() {
+        // SAFETY: as the caller promises.
+        *w = unsafe { at.add(i * 4).cast::<u32>().read_unaligned() };
+    }
+    out
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -179,6 +251,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
+    state: Option<GraphicsState>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -187,6 +260,7 @@ fn hand_out(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         shaders,
+        state: state.map(Arc::new),
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -205,8 +279,31 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    // The rest of `D3D12_GRAPHICS_PIPELINE_STATE_DESC`, after the stream
+    // output description (0x58): blend 0x78, sample mask 0x1c0, rasterizer
+    // 0x1c4, depth-stencil 0x1f0, topology type 0x23c, target count 0x240,
+    // formats 0x244, depth format 0x264, samples 0x268.
+    let at = (desc as *const GraphicsHead).cast::<u8>();
+    // SAFETY: the title passes a whole description.
+    let state = unsafe {
+        let count = at.add(0x240).cast::<u32>().read_unaligned().min(8) as usize;
+        let formats: [u32; 8] = words(at.add(0x244));
+        let mut depth = [0u32; 14];
+        depth[..13].copy_from_slice(&words::<13>(at.add(0x1f0)));
+        GraphicsState {
+            blend: words(at.add(0x78)),
+            sample_mask: words::<1>(at.add(0x1c0))[0],
+            raster: words(at.add(0x1c4)),
+            depth,
+            topology: words::<1>(at.add(0x23c))[0],
+            targets: formats[..count].to_vec(),
+            depth_format: words::<1>(at.add(0x264))[0],
+            samples: words::<1>(at.add(0x268))[0].max(1),
+        }
+    };
     hand_out(
         shaders,
+        Some(state),
         iid,
         out,
     )
@@ -225,6 +322,7 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
+        None,
         iid,
         out,
     )
@@ -297,6 +395,7 @@ pub(crate) extern "system" fn create_stream(
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
+    let mut state = GraphicsState::default();
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -314,10 +413,35 @@ pub(crate) extern "system" fn create_stream(
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
+        if at + size > desc.size {
+            break;
+        }
+        // The state subobjects, their data after the type (at +4).
+        let data = unsafe { desc.stream.add(at + 4) };
+        // SAFETY: inside the subobject, which is `size` bytes.
+        unsafe {
+            match kind {
+                8 => state.blend = words(data),
+                9 => state.sample_mask = words::<1>(data)[0],
+                10 => state.raster = words(data),
+                11 => state.depth[..13].copy_from_slice(&words::<13>(data)),
+                21 => state.depth = words(data),
+                14 => state.topology = words::<1>(data)[0],
+                15 => {
+                    let w: [u32; 9] = words(data);
+                    state.targets = w[..w[8].min(8) as usize].to_vec();
+                }
+                16 => state.depth_format = words::<1>(data)[0],
+                17 => state.samples = words::<1>(data)[0].max(1),
+                _ => {}
+            }
+        }
         at += size;
     }
+    let compute = shaders.iter().any(|s| s.stage == "compute");
     hand_out(
         shaders,
+        (!compute).then_some(state),
         iid,
         out,
     )
@@ -362,7 +486,13 @@ mod tests {
             code: std::ptr::null(),
             size: 0,
         };
-        let desc = GraphicsHead {
+        // The whole description: the head, then the state the host reads.
+        #[repr(C)]
+        struct Whole {
+            head: GraphicsHead,
+            rest: [u8; 0x220],
+        }
+        let head = GraphicsHead {
             root: std::ptr::null(),
             stages: [
                 Bytecode {
@@ -378,9 +508,15 @@ mod tests {
                 none(),
             ],
         };
+        let mut rest = [0u8; 0x220];
+        // Two targets (0x240 - 0x58 into the rest), the first of format 28.
+        rest[0x240 - 0x58] = 2;
+        rest[0x244 - 0x58] = 28;
+        let whole = Whole { head, rest };
+        let desc = &whole.head;
         let mut p = std::ptr::null();
         assert_eq!(
-            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
         assert_eq!(
@@ -389,7 +525,8 @@ mod tests {
         );
         // A second pipeline with the same pixel shader shares its container.
         let mut q = std::ptr::null();
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
+        create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut q);
+        assert_eq!(graphics_state(q as usize).map(|s| s.targets.clone()), Some(vec![28, 0]));
         assert!(Arc::ptr_eq(
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
@@ -440,5 +577,7 @@ mod tests {
         let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
         assert_eq!(hr, S_OK);
         assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
+        let state = graphics_state(p as usize).expect("graphics");
+        assert_eq!((state.topology, state.targets.as_slice()), (3, &[28][..]));
     }
 }
