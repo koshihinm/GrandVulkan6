@@ -28,6 +28,12 @@ pub(crate) enum Cmd {
     /// `(left, top, right, bottom)` each.
     Scissors(Vec<[i32; 4]>),
     Topology(u32),
+    /// `OMSetBlendFactor`.
+    BlendFactor([f32; 4]),
+    /// `OMSetStencilRef`.
+    StencilRef(u32),
+    /// `OMSetDepthBounds`: min, max.
+    DepthBounds(f32, f32),
     /// The descriptor heaps' objects.
     Heaps(Vec<usize>),
     /// A root descriptor table: its GPU handle.
@@ -41,6 +47,9 @@ pub(crate) enum Cmd {
     DrawIndexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch { x: u32, y: u32, z: u32 },
     DispatchMesh { x: u32 },
+    /// A mesh dispatch whose group count is the dword at `address` (title
+    /// memory, written by the card).
+    DispatchMeshIndirect { address: u64 },
     CopyResource { dst: usize, src: usize },
     /// Texture to texture: subresources, destination origin, source box
     /// (`left, top, front, right, bottom, back`; `None`: all of it).
@@ -159,7 +168,19 @@ pub(crate) extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, i
     crate::list::count_draw();
     if indirect == 0 {
         record(this, Cmd::DispatchMesh { x });
+    } else {
+        record(this, Cmd::DispatchMeshIndirect { address: indirect });
     }
+}
+pub(crate) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    // SAFETY: the title passes four floats or null (null: all ones).
+    record(this, Cmd::BlendFactor(unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4])));
+}
+pub(crate) extern "system" fn stencil_ref(this: This, value: u32) {
+    record(this, Cmd::StencilRef(value));
+}
+pub(crate) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    record(this, Cmd::DepthBounds(min, max));
 }
 pub(crate) extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], _count: u32, _rects: *const u8) {
     // SAFETY: the title passes four floats or null.

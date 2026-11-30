@@ -81,6 +81,10 @@ struct Exec {
     last: Vec<String>,
     /// `VK_EXT_mesh_shader`'s commands, with the extension.
     mesh: Option<ash::ext::mesh_shader::Device>,
+    /// Indirect mesh dispatches' group counts (x from title memory, y and
+    /// z 1), and the slots this submission used.
+    indirect: Option<crate::vk_memory::VkBuffer>,
+    indirect_used: u64,
 }
 
 /// The graphics state a list set, as draws use it.
@@ -94,6 +98,9 @@ struct DrawState {
     topology: u32,
     /// Address, bytes, `DXGI_FORMAT`.
     index: (u64, u32, u32),
+    blend: Option<[f32; 4]>,
+    stencil: u32,
+    bounds: Option<(f32, f32)>,
 }
 
 /// What a draw draws.
@@ -102,6 +109,8 @@ enum Call {
     Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
     Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Mesh { x: u32 },
+    /// Groups: the dword at this title address.
+    MeshIndirect { address: u64 },
 }
 
 /// The render scope open in a command buffer: its targets.
@@ -194,6 +203,8 @@ impl Exec {
             ran: Vec::new(),
             last: Vec::new(),
             mesh: gpu.mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
+            indirect: None,
+            indirect_used: 0,
         }
     }
 
@@ -382,6 +393,48 @@ impl Exec {
         true
     }
 
+    /// A slot of the indirect buffer holding the group count at the title
+    /// address `address` as x, and 1 as y and z: the copy and the barrier
+    /// that makes it the indirect command's are recorded (outside a render
+    /// scope); `None` if the address is not imported or the slots of this
+    /// submission are used up.
+    fn indirect_slot(&mut self, buffer: vk::CommandBuffer, address: u64) -> Option<(vk::Buffer, u64)> {
+        const SLOTS: u64 = 4096;
+        if self.indirect.is_none() {
+            self.indirect = self
+                .allocator
+                .create_buffer(SLOTS * 16, vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Location::DeviceLocal)
+                .ok();
+        }
+        let scratch = self.indirect.as_ref()?.buffer;
+        if self.indirect_used >= SLOTS || !address.is_multiple_of(4) {
+            return None;
+        }
+        let (src, src_offset, _) = self.memory.as_mut()?.buffer(address, 4)?;
+        let at = self.indirect_used * 16;
+        self.indirect_used += 1;
+        let device = &self.gpu.device;
+        let ones = [0u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        // SAFETY: recording outside a render scope; inside both buffers.
+        unsafe {
+            device.cmd_update_buffer(buffer, scratch, at, &ones);
+            let earlier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+            device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&earlier));
+            device.cmd_copy_buffer(buffer, src, scratch, &[vk::BufferCopy { src_offset, dst_offset: at, size: 4 }]);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
+                .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
+            device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+        Some((scratch, at))
+    }
+
     /// Ends the render scope `open`, if one is.
     fn end_rendering(&self, buffer: vk::CommandBuffer, open: &mut Option<Open>) {
         if open.take().is_some() {
@@ -445,7 +498,7 @@ impl Exec {
             return false;
         }
         let Some(g) = crate::vk_title::graphics(pipeline) else { return false };
-        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. }) {
+        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. } | Call::MeshIndirect { .. }) {
             return false;
         }
         let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
@@ -454,6 +507,14 @@ impl Exec {
         }
         let gpu = self.gpu;
         let key = (st.rtvs.clone(), st.dsv);
+        // An indirect group count: its dword copied (outside a render scope)
+        // to a slot of ours whose y and z are 1.
+        let mut indirect = None;
+        if let Call::MeshIndirect { address } = call {
+            self.end_rendering(buffer, open);
+            let Some(at) = self.indirect_slot(buffer, address) else { return false };
+            indirect = Some(at);
+        }
         if open.as_ref() != Some(&key) {
             self.end_rendering(buffer, open);
         }
@@ -589,8 +650,13 @@ impl Exec {
             }
             device.cmd_set_viewport_with_count(buffer, &viewports);
             device.cmd_set_scissor_with_count(buffer, &scissors);
-            device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
-            device.cmd_set_blend_constants(buffer, &[1.0; 4]);
+            device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, st.stencil & 0xFF);
+            device.cmd_set_blend_constants(buffer, &st.blend.unwrap_or([1.0; 4]));
+            // Only a pipeline with the depth bounds test has them dynamic.
+            if depth.is_some() && g.state.depth[13] != 0 {
+                let (min, max) = st.bounds.unwrap_or((0.0, 1.0));
+                device.cmd_set_depth_bounds(buffer, min.clamp(0.0, 1.0), max.clamp(0.0, 1.0));
+            }
             if !g.mesh {
                 device.cmd_set_primitive_topology(buffer, topology(st.topology));
             }
@@ -605,6 +671,11 @@ impl Exec {
                 Call::Mesh { x } => {
                     if let Some(mesh) = &self.mesh {
                         mesh.cmd_draw_mesh_tasks(buffer, x.min(1 << 22), 1, 1);
+                    }
+                }
+                Call::MeshIndirect { .. } => {
+                    if let (Some(mesh), Some((b, offset))) = (&self.mesh, indirect) {
+                        mesh.cmd_draw_mesh_tasks_indirect(buffer, b, offset, 1, 12);
                     }
                 }
             }
@@ -949,6 +1020,9 @@ impl Exec {
                 Cmd::Viewports(v) => st.viewports.clone_from(v),
                 Cmd::Scissors(r) => st.scissors.clone_from(r),
                 Cmd::Topology(t) => st.topology = *t,
+                Cmd::BlendFactor(f) => st.blend = Some(*f),
+                Cmd::StencilRef(v) => st.stencil = *v,
+                Cmd::DepthBounds(min, max) => st.bounds = Some((*min, *max)),
                 Cmd::IndexBuffer { address, size, format } => st.index = (*address, *size, *format),
                 Cmd::Heaps(h) => heaps.clone_from(h),
                 Cmd::Constants { compute: true, slot, offset, values } => {
@@ -968,13 +1042,14 @@ impl Exec {
                         self.stats.not_run += 1;
                     }
                 }
-                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
+                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } | Cmd::DispatchMeshIndirect { .. } => {
                     let call = match *cmd {
                         Cmd::Draw { vertices, instances, first, first_instance } => Call::Draw { vertices, instances, first, first_instance },
                         Cmd::DrawIndexed { indices, instances, first, base, first_instance } => {
                             Call::Indexed { indices, instances, first, base, first_instance }
                         }
                         Cmd::DispatchMesh { x } => Call::Mesh { x },
+                        Cmd::DispatchMeshIndirect { address } => Call::MeshIndirect { address },
                         _ => unreachable!(),
                     };
                     if self.draw(buffer, graphics_pipeline, &graphics_roots, &heaps, &st, &mut open, call) {
@@ -991,6 +1066,7 @@ impl Exec {
         if work {
             gpu.submit_command_buffers(&[buffer])?;
         }
+        self.indirect_used = 0;
         // SAFETY: the submission was waited for: nothing uses the sets.
         unsafe { device.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())? };
         self.stats.submissions += 1;
@@ -1651,6 +1727,9 @@ mod tests {
             Cmd::Viewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
             Cmd::Scissors(vec![[0, 0, 4, 4]]),
             Cmd::Topology(4),
+            Cmd::BlendFactor([0.5; 4]),
+            Cmd::StencilRef(3),
+            Cmd::DepthBounds(0.0, 1.0),
             draw.clone(),
             draw,
             Cmd::Barrier,

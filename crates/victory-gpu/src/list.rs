@@ -607,12 +607,9 @@ extern "system" fn ignored_state(_: This) {}
 mod state {
     pub(super) use crate::record::{
         compute_constant, compute_constants, compute_table, compute_view, dispatch, dispatch_mesh, dispatch_mesh_x,
-        draw, draw_indexed, graphics_constant, graphics_constants, graphics_table, graphics_view, heaps,
-        index_buffer, scissors, targets, topology, viewports,
+        blend_factor, depth_bounds, draw, draw_indexed, graphics_constant, graphics_constants, graphics_table,
+        graphics_view, heaps, index_buffer, scissors, stencil_ref, targets, topology, viewports,
     };
-    pub(super) use super::ignored_state as blend_factor;
-    pub(super) use super::ignored_state as stencil_ref;
-    pub(super) use super::ignored_state as depth_bounds;
     pub(super) use super::ignored_state as vertex_buffers;
 }
 
