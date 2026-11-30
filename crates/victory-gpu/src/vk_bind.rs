@@ -37,7 +37,7 @@ pub(crate) trait Images {
     /// 0: the resource's own) from `mip`, `mips` levels, for sampling or
     /// (`storage`) for storage; `None` if it has no image or cannot be
     /// viewed so.
-    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView>;
+    fn view_of(&mut self, resource: usize, format: u32, shape: Shape, storage: bool) -> Option<vk::ImageView>;
     /// Resources whose image was replaced since the last call: views of
     /// them made before name an image that is going.
     fn take_stale(&mut self) -> Vec<usize>;
@@ -342,14 +342,8 @@ impl Bindings {
                 _ => Encoded::Null,
             };
         }
-        // A texture: format, then (shader views) the most detailed mip and
-        // the mip count, (unordered views) the mip slice.
-        let (format, mip, mips) = match (desc, unordered) {
-            (Some(d), false) => (d[0], d[4], d[5]),
-            (Some(d), true) => (d[0], d[2], 1),
-            (None, _) => (0, 0, u32::MAX),
-        };
-        match images.view_of(resource, format, mip, mips, unordered) {
+        let Some(shape) = Shape::of(desc, unordered) else { return Encoded::Null };
+        match images.view_of(resource, desc.map_or(0, |d| d[0]), shape, unordered) {
             Some(view) => Encoded::Image(if unordered { HeapSlot::StorageImage } else { HeapSlot::SampledImage }, view),
             None => Encoded::Null,
         }
@@ -453,6 +447,72 @@ impl Drop for Bindings {
             self.gpu.device.destroy_sampler(self.default_sampler, None);
             for &s in self.made_samplers.values() {
                 self.gpu.device.destroy_sampler(s, None);
+            }
+        }
+    }
+}
+
+/// What a texture view sees of its texture, from its description: the
+/// view's dimension, mips and array slices (the shader declares the same
+/// dimension; a view of another one is undefined on the card).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Shape {
+    /// `None`: as the image is (a view without a description).
+    pub(crate) dim: Option<Dim>,
+    pub(crate) mip: u32,
+    /// `u32::MAX`: all from `mip`.
+    pub(crate) mips: u32,
+    pub(crate) layer: u32,
+    /// `u32::MAX`: all from `layer`.
+    pub(crate) layers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Dim {
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D2Ms,
+    D2MsArray,
+    D3,
+    Cube,
+    CubeArray,
+}
+
+impl Shape {
+    /// From a shader view's (`D3D12_SHADER_RESOURCE_VIEW_DESC`, union at
+    /// word 4) or an unordered view's (`D3D12_UNORDERED_ACCESS_VIEW_DESC`,
+    /// union at word 2) description; `None` for dimensions that are not
+    /// textures.
+    pub(crate) fn of(desc: Option<&[u32; 10]>, unordered: bool) -> Option<Shape> {
+        let Some(d) = desc else {
+            return Some(Shape { dim: None, mip: 0, mips: u32::MAX, layer: 0, layers: u32::MAX });
+        };
+        let shape = |dim, mip, mips, layer, layers| Some(Shape { dim: Some(dim), mip, mips, layer, layers });
+        if unordered {
+            match d[1] {
+                2 => shape(Dim::D1, d[2], 1, 0, 1),
+                3 => shape(Dim::D1Array, d[2], 1, d[3], d[4]),
+                4 => shape(Dim::D2, d[2], 1, 0, 1),
+                5 => shape(Dim::D2Array, d[2], 1, d[3], d[4]),
+                6 => shape(Dim::D2Ms, 0, 1, 0, 1),
+                7 => shape(Dim::D2MsArray, 0, 1, d[2], d[3]),
+                8 => shape(Dim::D3, d[2], 1, 0, 1),
+                _ => None,
+            }
+        } else {
+            match d[1] {
+                2 => shape(Dim::D1, d[4], d[5], 0, 1),
+                3 => shape(Dim::D1Array, d[4], d[5], d[6], d[7]),
+                4 => shape(Dim::D2, d[4], d[5], 0, 1),
+                5 => shape(Dim::D2Array, d[4], d[5], d[6], d[7]),
+                6 => shape(Dim::D2Ms, 0, 1, 0, 1),
+                7 => shape(Dim::D2MsArray, 0, 1, d[4], d[5]),
+                8 => shape(Dim::D3, d[4], d[5], 0, 1),
+                9 => shape(Dim::Cube, d[4], d[5], 0, 6),
+                10 => shape(Dim::CubeArray, d[4], d[5], d[6], d[7].saturating_mul(6)),
+                _ => None,
             }
         }
     }

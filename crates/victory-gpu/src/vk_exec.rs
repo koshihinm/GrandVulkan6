@@ -73,7 +73,7 @@ struct Exec {
     stale: Vec<usize>,
     stats: Stats,
     /// Image views made for descriptors: by image, format, mips.
-    views: HashMap<(usize, vk::Format, u32, u32), vk::ImageView>,
+    views: HashMap<(usize, vk::Format, u32, u32, Option<crate::vk_bind::Shape>), vk::ImageView>,
     /// Title memory imported into Vulkan.
     memory: Option<TitleMemory>,
     /// The title's heaps as the Vulkan heap sets.
@@ -505,7 +505,7 @@ impl Exec {
         let layer = tv.layer.min(image.layers - 1);
         let (handle, aspect) = (image.handle(), image.aspect);
         let (width, height) = ((image.extent.width >> mip).max(1), (image.extent.height >> mip).max(1));
-        let key = (ash::vk::Handle::as_raw(handle) as usize | 1 << 62, format, mip, layer);
+        let key = (ash::vk::Handle::as_raw(handle) as usize | 1 << 62, format, mip, layer, None);
         if let Some(&v) = self.views.get(&key) {
             return Some((v, format, width, height));
         }
@@ -1582,12 +1582,48 @@ impl Images for Exec {
         std::mem::take(&mut self.stale)
     }
 
-    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView> {
+    fn view_of(&mut self, resource: usize, format: u32, shape: crate::vk_bind::Shape, storage: bool) -> Option<vk::ImageView> {
+        use crate::vk_bind::Dim;
+        use vk::ImageViewType as T;
         let gpu = self.gpu;
-        let (handle, own_format, all_mips, depth, layers, own_aspect, ready, flags) = {
+        let (handle, own_format, all_mips, depth, layers, own_aspect, ready, flags, desc) = {
             let i = self.image(resource as This)?;
-            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready, i.desc.flags)
+            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready, i.desc.flags, i.desc)
         };
+        // The view's dimension, as the shader declares it, must fit the
+        // image: one that does not is a null descriptor (reads zeros).
+        let (one_d, three_d, multisampled) = (desc.dimension == 2, desc.dimension == 4, desc.samples > 1);
+        let cube = desc.dimension == 3 && layers >= 6 && !multisampled;
+        let view_type = match shape.dim {
+            None if three_d => T::TYPE_3D,
+            None if one_d => if layers > 1 { T::TYPE_1D_ARRAY } else { T::TYPE_1D },
+            None => if layers > 1 { T::TYPE_2D_ARRAY } else { T::TYPE_2D },
+            Some(Dim::D1) if one_d => T::TYPE_1D,
+            Some(Dim::D1Array) if one_d => T::TYPE_1D_ARRAY,
+            Some(Dim::D2) if !one_d && !three_d && !multisampled => T::TYPE_2D,
+            Some(Dim::D2Array) if !one_d && !three_d && !multisampled => T::TYPE_2D_ARRAY,
+            Some(Dim::D2Ms) if multisampled => T::TYPE_2D,
+            Some(Dim::D2MsArray) if multisampled => T::TYPE_2D_ARRAY,
+            Some(Dim::D3) if three_d => T::TYPE_3D,
+            Some(Dim::Cube) if cube && !storage => T::CUBE,
+            Some(Dim::CubeArray) if cube && !storage => T::CUBE_ARRAY,
+            _ => return None,
+        };
+        let layer = if three_d { 0 } else { shape.layer };
+        if layer >= layers {
+            return None;
+        }
+        let layer_count = match view_type {
+            T::TYPE_3D => 1,
+            T::TYPE_1D | T::TYPE_2D => 1,
+            T::CUBE => 6,
+            T::CUBE_ARRAY => (shape.layers.min(layers - layer).max(6) / 6) * 6,
+            _ => shape.layers.min(layers - layer).max(1),
+        };
+        if layer + layer_count > layers {
+            return None;
+        }
+        let (mip, mips) = (shape.mip, shape.mips);
         // A view's format must be of the image's size class: another is the
         // image's own.
         // Depth and stencil images are viewed in their own format.
@@ -1611,22 +1647,27 @@ impl Images for Exec {
         }
         let mip = mip.min(all_mips - 1);
         let mips = mips.min(all_mips - mip).max(1);
-        let key = (ash::vk::Handle::as_raw(handle) as usize | usize::from(storage) << 63, format, mip, mips);
+        let mips = if multisampled { 1 } else { mips };
+        let shape = crate::vk_bind::Shape { dim: shape.dim, mip, mips, layer, layers: layer_count };
+        let key = (ash::vk::Handle::as_raw(handle) as usize | usize::from(storage) << 63, format, mip, mips, Some(shape));
         if let Some(&v) = self.views.get(&key) {
             return Some(v);
         }
-        let view_type = match (depth > 1, layers > 1) {
-            (true, _) => vk::ImageViewType::TYPE_3D,
-            (false, true) => vk::ImageViewType::TYPE_2D_ARRAY,
-            _ => vk::ImageViewType::TYPE_2D,
-        };
+        let _ = depth;
         // Depth and stencil images are read through their depth.
         let aspect = if own_aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { own_aspect };
         let info = vk::ImageViewCreateInfo::default()
             .image(handle)
             .view_type(view_type)
             .format(format)
-            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(mips).layer_count(vk::REMAINING_ARRAY_LAYERS));
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(mip)
+                    .level_count(mips)
+                    .base_array_layer(layer)
+                    .layer_count(layer_count),
+            );
         let needs_prepare = !ready;
         // SAFETY: plain creation over our image.
         let view = unsafe { gpu.device.create_image_view(&info, None) }.ok()?;
@@ -1909,6 +1950,31 @@ mod tests {
             let start = (row * 256) as usize;
             assert_eq!(got, &picture[start..start + 32], "row {row}");
         }
+    }
+
+    /// Texture views take the dimension, mips and slices of the title's
+    /// view description; one that does not fit the image is null.
+    #[test]
+    fn texture_views_follow_their_description() {
+        use crate::vk_bind::{Dim, Shape};
+        let Some(gpu) = Gpu::headless() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut exec = Exec::new(gpu);
+        let texture = crate::resource::test_texture(16, 16, 28, vk_resource::FLAG_UNORDERED) as usize;
+        // Shader view, Texture2D, mip 0, all mips.
+        let d2 = Shape::of(Some(&[28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0]), false).unwrap();
+        assert_eq!(d2.dim, Some(Dim::D2));
+        assert!(exec.view_of(texture, 28, d2, false).is_some());
+        // The same as a storage view (RWTexture2D, mip 0).
+        let rw = Shape::of(Some(&[28, 4, 0, 0, 0, 0, 0, 0, 0, 0]), true).unwrap();
+        assert!(exec.view_of(texture, 28, rw, true).is_some());
+        // Texture3D and TextureCube of a plain 2D texture: null.
+        let d3 = Shape::of(Some(&[28, 8, 0x1688, 0, 0, 1, 0, 0, 0, 0]), false).unwrap();
+        let cube = Shape::of(Some(&[28, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0]), false).unwrap();
+        assert!(exec.view_of(texture, 28, d3, false).is_none());
+        assert!(exec.view_of(texture, 28, cube, false).is_none());
+        // A buffer dimension is no texture view.
+        assert!(Shape::of(Some(&[28, 1, 0, 0, 0, 0, 0, 0, 0, 0]), false).is_none());
     }
 
     /// A title render target, cleared through a recorded

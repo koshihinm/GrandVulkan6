@@ -105,6 +105,13 @@ pub fn format(dxgi: u32) -> Option<vk::Format> {
         97 | 98 => F::BC7_UNORM_BLOCK,
         99 => F::BC7_SRGB_BLOCK,
         115 => F::B4G4R4A4_UNORM_PACK16,
+        // The console's own: 10-bit float colour with 2-bit alpha (no host
+        // format; the nearest 32-bit float one), 16-bit depth with stencil
+        // (made as 32-bit float depth with stencil) and its views.
+        116 | 117 => F::B10G11R11_UFLOAT_PACK32,
+        118 => F::D24_UNORM_S8_UINT,
+        119 => F::R16_UNORM,
+        120 => F::R8_UINT,
         _ => return None,
     })
 }

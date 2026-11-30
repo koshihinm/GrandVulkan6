@@ -65,6 +65,8 @@ pub(crate) struct Graphics {
     pub(crate) plan: Plan,
     pub(crate) statics: Option<StaticSamplers>,
     modules: Vec<(ash::vk::ShaderStageFlags, VkShaderModule)>,
+    /// Each module's SPIR-V, written out if Vulkan refuses a pipeline.
+    spirv: Vec<Vec<u32>>,
     pub(crate) stages: Vec<GraphicsStage>,
     /// The root views of every stage (what fills set 0).
     pub(crate) root_cbvs: Vec<u8>,
@@ -90,11 +92,42 @@ impl Graphics {
             match gpu.create_title_graphics(&stages, self.layout.pipeline_layout, &self.state, colors, depth) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    tracing::warn!(pipeline = self.hash, ?colors, ?depth, "a graphics pipeline was refused ({e:?})");
+                    let written = self.write_refused(colors, depth);
+                    tracing::warn!(pipeline = self.hash, ?colors, ?depth, written, "a graphics pipeline was refused ({e:?})");
                     None
                 }
             }
         })
+    }
+
+    /// Writes the refused pipeline's SPIR-V (one file per stage) and its
+    /// state to `vulkan-refused` in the working directory (another with
+    /// `VICTORY_VK_REFUSED`), at most once per pipeline and 64 in a run;
+    /// says where.
+    fn write_refused(&self, colors: &[ash::vk::Format], depth: ash::vk::Format) -> String {
+        static WRITTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if written.contains(&self.hash) || written.len() >= 64 {
+            return String::new();
+        }
+        written.push(self.hash.clone());
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_VK_REFUSED").unwrap_or_else(|| "vulkan-refused".into()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return String::new();
+        }
+        for (i, ((stage, _), words)) in self.modules.iter().zip(&self.spirv).enumerate() {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{}-{i}-{:?}.spv", self.hash, stage)), bytes);
+        }
+        let state = format!(
+            "colors {colors:?}\ndepth {depth:?}\nmesh {}\nuser data dwords {}\npush offsets {:?}\n{:#?}\n",
+            self.mesh,
+            self.user_data_dwords,
+            self.stages.iter().map(|s| s.push_offset).collect::<Vec<_>>(),
+            self.state
+        );
+        let _ = std::fs::write(dir.join(format!("{}-state.txt", self.hash)), state);
+        dir.display().to_string()
     }
 
     /// Each stage's root input, as one root signature.
@@ -337,11 +370,13 @@ pub(crate) fn make_graphics(
             outputs = Some(spirv::recorded_outputs());
         }
         let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
-        converted.push((i, stage, module, GraphicsStage { host: host.clone(), push_offset: offset }));
+        converted.push((i, stage, module, words, GraphicsStage { host: host.clone(), push_offset: offset }));
     }
     converted.sort_by_key(|c| c.0);
-    for (_, stage, module, graphics_stage) in converted {
+    let mut spirv_words = Vec::new();
+    for (_, stage, module, words, graphics_stage) in converted {
         modules.push((stage, module));
+        spirv_words.push(words);
         graphics_stages.push(graphics_stage);
     }
     let layout = gpu
@@ -365,6 +400,7 @@ pub(crate) fn make_graphics(
         plan,
         statics,
         modules,
+        spirv: spirv_words,
         stages: graphics_stages,
         root_cbvs,
         root_srvs,
