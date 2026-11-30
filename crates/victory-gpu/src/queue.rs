@@ -326,6 +326,11 @@ extern "system" fn present(
             last_draw = ?writes.map(|w| w.1),
             "the presented picture"
         );
+        // Every image drawn to since, and what it holds: where a frame
+        // goes dark.
+        for line in crate::vk_exec::targets_report() {
+            tracing::info!(frame, "drawn to: {line}");
+        }
     }
     if let Some(host) = crate::vk::host() {
         host.present_from(shown.map(|(image, size, _)| (image, size)), [0.0, 0.0, 0.0, 1.0]);

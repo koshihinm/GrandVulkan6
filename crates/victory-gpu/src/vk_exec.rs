@@ -97,6 +97,9 @@ struct Exec {
     last: Vec<String>,
     /// `VK_EXT_mesh_shader`'s commands, with the extension.
     mesh: Option<ash::ext::mesh_shader::Device>,
+    /// Images draws rendered to since the last [`targets_report`], with the
+    /// draws.
+    drawn_since: HashMap<usize, u64>,
     /// Zeros, for vertex inputs no vertex buffer feeds (stride 0).
     zeros: Option<crate::vk_memory::VkBuffer>,
     /// Indirect mesh dispatches' group counts (x from title memory, y and
@@ -234,6 +237,7 @@ impl Exec {
             indirect: None,
             indirect_used: 0,
             zeros: None,
+            drawn_since: HashMap::new(),
         }
     }
 
@@ -922,8 +926,11 @@ impl Exec {
             &push[..push.len().min(24)]
         );
         for &h in &st.rtvs {
-            if let Some(i) = crate::descriptor::target_view(h).and_then(|t| self.images.get_mut(&(t.resource as usize))) {
-                i.last_draw.clone_from(&said);
+            if let Some(t) = crate::descriptor::target_view(h) {
+                if let Some(i) = self.images.get_mut(&(t.resource as usize)) {
+                    i.last_draw.clone_from(&said);
+                }
+                *self.drawn_since.entry(t.resource as usize).or_default() += 1;
             }
         }
         if !self.ran.contains(&g.hash) && self.ran.len() < 32 {
@@ -1664,13 +1671,22 @@ pub(crate) fn writes_to(resource: This) -> Option<([u64; 3], String)> {
 /// pixel's bytes; `None` without a colour image of four bytes a texel.
 pub(crate) fn probe(resource: This) -> Option<(u64, [u8; 4])> {
     let exec = exec()?.lock().unwrap_or_else(|e| e.into_inner());
+    let (nonzero, _, centre) = probe_image(&exec, resource as usize)?;
+    Some((nonzero, centre.get(..4)?.try_into().ok()?))
+}
+
+/// The first mip and slice of the colour image of `key`, read back: texels
+/// that are not all zero, all texels, and the centre texel's bytes; `None`
+/// for images that cannot be read so (compressed, multisampled, depth).
+fn probe_image(exec: &Exec, key: usize) -> Option<(u64, u64, Vec<u8>)> {
     let gpu = exec.gpu;
-    let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
-    if texel_bytes(image.format) != 4 {
+    let image = exec.images.get(&key).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
+    let texel = texel_bytes(image.format) as usize;
+    if texel == 0 || is_compressed(image.format) {
         return None;
     }
     let (handle, width, height) = (image.handle(), image.extent.width, image.extent.height);
-    let bytes = u64::from(width) * u64::from(height) * 4;
+    let bytes = u64::from(width) * u64::from(height) * texel as u64;
     let out = exec.allocator.create_buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).ok()?;
     let mut c = gpu.create_command_context().ok()?;
     let region = vk::BufferImageCopy::default()
@@ -1684,9 +1700,37 @@ pub(crate) fn probe(resource: This) -> Option<(u64, [u8; 4])> {
     gpu.submit_command_buffers(&[c.buffer]).ok()?;
     let mut pixels = vec![0u8; bytes as usize];
     out.read(0, &mut pixels).ok()?;
-    let nonzero = pixels.chunks_exact(4).filter(|p| p != &[0, 0, 0, 0]).count() as u64;
-    let centre = ((height / 2) as usize * width as usize + (width / 2) as usize) * 4;
-    Some((nonzero, pixels[centre..centre + 4].try_into().ok()?))
+    let nonzero = pixels.chunks_exact(texel).filter(|p| p.iter().any(|&b| b != 0)).count() as u64;
+    let centre = ((height / 2) as usize * width as usize + (width / 2) as usize) * texel;
+    Some((nonzero, u64::from(width) * u64::from(height), pixels[centre..centre + texel].to_vec()))
+}
+
+/// Whether `format` is block compressed.
+fn is_compressed(format: vk::Format) -> bool {
+    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
+}
+
+/// The images draws rendered to since the last call, most drawn first (at
+/// most 16): size, format, draws, the last draw's pipeline, and what the
+/// image holds (texels not all zero of all, the centre texel), for the log.
+pub(crate) fn targets_report() -> Vec<String> {
+    let Some(exec) = exec() else { return Vec::new() };
+    let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
+    let mut drawn: Vec<(usize, u64)> = std::mem::take(&mut exec.drawn_since).into_iter().collect();
+    drawn.sort_by_key(|d| std::cmp::Reverse(d.1));
+    drawn
+        .into_iter()
+        .take(16)
+        .filter_map(|(key, draws)| {
+            let i = exec.images.get(&key)?;
+            let pipeline = i.last_draw.split(' ').next().unwrap_or("").to_owned();
+            let line = format!("{:#x} {}x{} {:?}: {draws} draws, last {pipeline}", key, i.extent.width, i.extent.height, i.format);
+            Some(match probe_image(&exec, key) {
+                Some((nonzero, all, centre)) => format!("{line}; {nonzero} of {all} texels not zero, centre {centre:?}"),
+                None => line,
+            })
+        })
+        .collect()
 }
 
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
