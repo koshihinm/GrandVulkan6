@@ -41,6 +41,7 @@ mod vk_exec;
 pub mod vk_gpu;
 pub mod vk_graphics;
 pub mod vk_heap;
+pub mod vk_import;
 pub mod vk_layout;
 pub mod vk_memory;
 pub mod vk_pipeline;

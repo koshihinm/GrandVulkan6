@@ -30,6 +30,9 @@ pub struct Gpu {
     pub descriptor_indexing: bool,
     /// Whether `VK_KHR_swapchain` was enabled.
     pub swapchain: bool,
+    /// Whether `VK_EXT_external_memory_host` was enabled: title memory
+    /// imported as device memory (`vk_import`).
+    pub host_import: bool,
 }
 
 // SAFETY: Vulkan handles are plain values and the dispatch tables are
@@ -162,8 +165,14 @@ impl Gpu {
         let available = unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .map_err(|e| GpuError::Vk("vkEnumerateDeviceExtensionProperties", e))?;
         let swapchain = want_swapchain && has(&available, ash::khr::swapchain::NAME);
-        let extensions: Vec<*const c_char> =
-            if swapchain { vec![ash::khr::swapchain::NAME.as_ptr()] } else { Vec::new() };
+        let host_import = has(&available, ash::ext::external_memory_host::NAME);
+        let mut extensions: Vec<*const c_char> = Vec::new();
+        if swapchain {
+            extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if host_import {
+            extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
 
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
         if descriptor_indexing {
@@ -194,7 +203,7 @@ impl Gpu {
             unsafe { instance.create_device(physical_device, &info, None) }.map_err(|e| GpuError::Vk("vkCreateDevice", e))?;
         // SAFETY: the family and index were asked for at creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain })
+        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import })
     }
 
     /// Bytes of the device's own memory (the largest device-local heap).
