@@ -44,6 +44,10 @@ pub(crate) struct Image {
     aspect: vk::ImageAspectFlags,
     /// Moved to `GENERAL` (by a submission that ran).
     ready: bool,
+    /// For a texture the title writes in its memory: the hash of the
+    /// memory last uploaded, and the submission it was last looked at.
+    content: Option<[u8; 32]>,
+    looked: u64,
 }
 
 impl Image {
@@ -118,6 +122,9 @@ struct Stats {
     dispatched: u64,
     /// Draws and mesh dispatches run on the card.
     drawn: u64,
+    /// Textures brought up from title memory, and their bytes.
+    uploads: u64,
+    uploaded_bytes: u64,
     clears: u64,
     copies: u64,
     /// Recorded but not run: draws, dispatches.
@@ -187,6 +194,95 @@ impl Exec {
             ran: Vec::new(),
             last: Vec::new(),
             mesh: gpu.mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
+        }
+    }
+
+    /// Brings the image of the texture `resource` up to date with the
+    /// texture's title memory, if the title writes it there (no render
+    /// target, depth or unordered access flag: what the card writes is not
+    /// in title memory) and it changed since the last upload: the memory
+    /// (console tiled layout) is detiled, every mip of every slice, into a
+    /// staging buffer and copied into the image, in a submission of its own
+    /// that runs before the one being recorded.
+    fn upload(&mut self, resource: usize) {
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_UPLOAD").is_some_and(|v| v == "0")) {
+            return;
+        }
+        let gpu = self.gpu;
+        let submissions = self.stats.submissions;
+        let Some(image) = self.images.get_mut(&resource) else { return };
+        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL | vk_resource::FLAG_UNORDERED;
+        if image.desc.flags & written != 0 || image.aspect != vk::ImageAspectFlags::COLOR {
+            return;
+        }
+        image.looked = submissions;
+        let Some((data, desc)) = crate::resource::texture_memory(resource as This) else { return };
+        let Some(layout) = crate::resource::texture_layout(&desc) else { return };
+        let plane = &layout.planes[0].layout;
+        if plane.desc.element_bytes != texel_bytes(image.format) || plane.desc.samples != 1 {
+            return;
+        }
+        let mut tiled = vec![0u8; plane.size as usize];
+        if !crate::memory::read_into(data, &mut tiled) {
+            return;
+        }
+        let hash = *blake3::hash(&tiled).as_bytes();
+        if image.content == Some(hash) {
+            return;
+        }
+        // Linear rows of every subresource, one after another.
+        let three_d = plane.desc.dimension == victory_formats::texture::Dimension::Tex3d;
+        let slices = if three_d { 1 } else { image.layers };
+        let mips = image.mips.min(plane.mips.len() as u32);
+        let bytes = u64::from(plane.desc.element_bytes);
+        let block = plane.desc.block;
+        let mut linear = Vec::new();
+        let mut regions = Vec::new();
+        for slice in 0..slices {
+            for mip in 0..mips {
+                let m = &plane.mips[mip as usize];
+                let row = u64::from(m.width) * bytes;
+                let size = row * u64::from(m.height) * u64::from(m.depth.max(1));
+                let at = linear.len();
+                linear.resize(at + size as usize, 0);
+                if plane.detile(&tiled, mip, slice, &mut linear[at..], row as usize, (row * u64::from(m.height)) as usize).is_err() {
+                    return;
+                }
+                let texels = |whole: u32| (whole >> mip).max(1);
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at as u64)
+                        .buffer_row_length(m.width * block)
+                        .buffer_image_height(m.height * block)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(mip).base_array_layer(slice).layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: texels(image.extent.width),
+                            height: texels(image.extent.height),
+                            depth: texels(image.extent.depth),
+                        }),
+                );
+            }
+        }
+        let Ok(staging) = self.allocator.create_buffer(linear.len().max(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC, Location::Upload) else { return };
+        if staging.write(0, &linear).is_err() {
+            return;
+        }
+        let Ok(mut c) = gpu.create_command_context() else { return };
+        Exec::prepare(&gpu.device, c.buffer, image);
+        // SAFETY: recording; the image is in GENERAL, the regions inside it and the staging buffer.
+        unsafe {
+            gpu.device.cmd_copy_buffer_to_image(c.buffer, staging.buffer, image.handle(), vk::ImageLayout::GENERAL, &regions);
+            if c.end().is_err() {
+                return;
+            }
+        }
+        if gpu.submit_command_buffers(&[c.buffer]).is_ok() {
+            image.content = Some(hash);
+            self.stats.uploads += 1;
+            self.stats.uploaded_bytes += linear.len() as u64;
         }
     }
 
@@ -538,8 +634,11 @@ impl Exec {
                             layers: spec.layers,
                             aspect: vk_resource::aspects(spec.format),
                             ready: false,
+                            content: None,
+                            looked: 0,
                         },
                     );
+                    self.upload(key);
                 }
                 Err(why) => {
                     tracing::warn!(?desc, why, "a title texture has no Vulkan image");
@@ -574,7 +673,39 @@ impl Exec {
         image.ready = true;
     }
 
+    /// Looks again at the title memory of textures not looked at for
+    /// [`RELOOK`] submissions, up to [`RELOOK_BYTES`] of it per submission.
+    fn relook(&mut self) {
+        let due = self.stats.submissions.saturating_sub(RELOOK);
+        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL | vk_resource::FLAG_UNORDERED;
+        let mut stale: Vec<(u64, usize)> = self
+            .images
+            .iter()
+            .filter(|(_, i)| i.looked <= due && i.desc.flags & written == 0 && i.aspect == vk::ImageAspectFlags::COLOR)
+            .map(|(&k, i)| (i.looked, k))
+            .collect();
+        stale.sort_unstable();
+        let mut budget = RELOOK_BYTES;
+        for (_, key) in stale {
+            let Some(bytes) = crate::resource::texture_memory(key as This)
+                .and_then(|(_, d)| crate::resource::texture_layout(&d))
+                .map(|t| t.planes[0].layout.size)
+            else {
+                if let Some(i) = self.images.get_mut(&key) {
+                    i.looked = self.stats.submissions;
+                }
+                continue;
+            };
+            if bytes > budget && budget < RELOOK_BYTES {
+                break;
+            }
+            budget = budget.saturating_sub(bytes);
+            self.upload(key);
+        }
+    }
+
     fn run(&mut self, cmds: &[Cmd]) -> Result<(), vk::Result> {
+        self.relook();
         let gpu = self.gpu;
         let device = &gpu.device;
         let mut commands = gpu.create_command_context()?;
@@ -758,6 +889,8 @@ impl Exec {
                 copies = self.stats.copies,
                 dispatched = self.stats.dispatched,
                 drawn = self.stats.drawn,
+                uploads = self.stats.uploads,
+                uploaded_mib = self.stats.uploaded_bytes >> 20,
                 not_run = self.stats.not_run,
                 imported_mib = self.memory.as_ref().map_or(0, |m| m.imported_bytes() >> 20),
                 clear_colors = ?self.stats.colors,
@@ -1089,6 +1222,13 @@ fn root_set(
     Some(set)
 }
 
+/// Submissions between two looks at a texture's title memory (streamed
+/// pages, movie frames and glyph atlases change it).
+const RELOOK: u64 = 32;
+/// Bytes of texture memory looked at again per submission, at most (one
+/// texture larger than that alone).
+const RELOOK_BYTES: u64 = 64 << 20;
+
 /// `D3D_PRIMITIVE_TOPOLOGY` as a Vulkan topology.
 fn topology(d3d: u32) -> vk::PrimitiveTopology {
     use vk::PrimitiveTopology as T;
@@ -1404,6 +1544,58 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((exec.stats.drawn, exec.stats.not_run), (2, 0));
+    }
+
+    /// A texture the title wrote in its memory, in the console's tiled
+    /// layout, reaches its Vulkan image detiled; writing the memory again
+    /// is seen at the next look, an unchanged memory is not uploaded again.
+    #[test]
+    fn title_texture_memory_is_detiled_into_the_image() {
+        let Some(gpu) = Gpu::headless() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut exec = Exec::new(gpu);
+        // 64x64 R8G8B8A8_UNORM, sampled only (standard 4 KiB swizzle).
+        let texture = crate::resource::test_texture(64, 64, 28, 0);
+        let (data, desc) = crate::resource::texture_memory(texture).unwrap();
+        let layout = crate::resource::texture_layout(&desc).unwrap();
+        let plane = &layout.planes[0].layout;
+        let picture = |seed: u8| -> Vec<u8> { (0..64 * 64 * 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect() };
+        let write = |linear: &[u8]| {
+            // SAFETY: the texture's committed memory is its layout's size.
+            let tiled = unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), plane.size as usize) };
+            plane.tile(tiled, 0, 0, linear, 64 * 4, 64 * 64 * 4).unwrap();
+        };
+        let read = |exec: &mut Exec| -> Vec<u8> {
+            let image = exec.images.get(&(texture as usize)).unwrap();
+            let out = exec.allocator.create_buffer(64 * 64 * 4, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).unwrap();
+            let mut commands = gpu.create_command_context().unwrap();
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: 64, height: 64, depth: 1 });
+            // SAFETY: recording; the image is in GENERAL and done.
+            unsafe {
+                gpu.device.cmd_copy_image_to_buffer(commands.buffer, image.handle(), vk::ImageLayout::GENERAL, out.buffer, &[region]);
+                commands.end().unwrap();
+            }
+            gpu.submit_command_buffers(&[commands.buffer]).unwrap();
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            out.read(0, &mut pixels).unwrap();
+            pixels
+        };
+        write(&picture(1));
+        assert!(exec.image(texture).is_some());
+        assert_eq!(exec.stats.uploads, 1);
+        assert_eq!(read(&mut exec), picture(1));
+        // Unchanged: looked at, not uploaded.
+        exec.stats.submissions += RELOOK;
+        exec.relook();
+        assert_eq!(exec.stats.uploads, 1);
+        // Changed: uploaded at the next look.
+        write(&picture(9));
+        exec.stats.submissions += RELOOK;
+        exec.relook();
+        assert_eq!(exec.stats.uploads, 2);
+        assert_eq!(read(&mut exec), picture(9));
     }
 
     /// A title render target, cleared through a recorded
