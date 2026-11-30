@@ -346,5 +346,29 @@ mod tests {
         assert!(build(many, &[]).is_err());
     }
 
+    /// The stage converts to SPIR-V (as the Vulkan host makes it, behind a
+    /// vertex stage whose outputs it links to by semantic), and its outputs
+    /// are recorded for the pixel stage. Skips without the converter.
+    #[test]
+    fn the_rectangle_stage_converts_to_spirv() {
+        use super::super::spirv::{self, Api, BindingMap, IoLink};
+        let Ok(api) = Api::load() else {
+            eprintln!("no dxil-spirv; skipped");
+            return;
+        };
+        let gs = build(outputs(), &[]).unwrap();
+        let link = |semantic: &str, index, location| IoLink { semantic: semantic.into(), index, location, component: 0, flags: 0 };
+        let map = BindingMap {
+            record_outputs: true,
+            link_inputs: Some(vec![link("TEXCOORD", 0, 1), link("TEXCOORD", 1, 2)]),
+            ..Default::default()
+        };
+        let words = spirv::convert(&api, &gs, None, Some(&map)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(words[0], 0x0723_0203);
+        let outs = spirv::recorded_outputs();
+        assert!(outs.iter().any(|o| o.semantic == "TEXCOORD" && o.index == 0 && o.location == 1), "{outs:?}");
+        assert!(outs.iter().any(|o| o.semantic == "TEXCOORD" && o.index == 1 && o.location == 2), "{outs:?}");
+    }
+
 
 }

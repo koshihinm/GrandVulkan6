@@ -353,6 +353,7 @@ pub(crate) fn make_graphics(
     let mut outputs: Option<Vec<spirv::IoLink>> = None;
     let mut vertex_inputs: Vec<spirv::IoLink> = Vec::new();
     let mut converted = Vec::new();
+    let mut rectangles = None;
     for i in order {
         let (host, &stage, &offset) = (&stages[i], &flags[i], &offsets[i]);
         let mut map = binding_map(&plan, &mapped, heap.map(|_| crate::vk_heap::HEAP));
@@ -381,6 +382,27 @@ pub(crate) fn make_graphics(
         }
         let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
         converted.push((i, stage, module, words, GraphicsStage { host: host.clone(), push_offset: offset }));
+        // A pipeline for the console's rectangle lists (topology type 19):
+        // the geometry stage that completes each rectangle from the three
+        // vertices the vertex stage made, between it and the pixel stage.
+        if host.stage == HwStage::Vs && state.topology == RECTANGLES {
+            let ps = stages.iter().find(|h| h.stage == HwStage::Ps).map(|h| &h.dxil[..]);
+            // Without it (a vertex stage the translator cannot complete
+            // rectangles for), each rectangle draws as its one triangle.
+            let made = victory_shader::emit::rect_list_gs(&host.dxil, ps).map_err(|e| e.to_string()).and_then(|gs| {
+                let map = spirv::BindingMap { record_outputs: true, link_inputs: outputs.clone(), ..Default::default() };
+                let words = spirv::convert(api, &gs, None, Some(&map)).map_err(|e| e.to_string())?;
+                let module = gpu.create_shader_module(&words).map_err(|e| format!("{e:?}"))?;
+                Ok((module, words, spirv::recorded_outputs()))
+            });
+            match made {
+                Ok((module, words, gs_outputs)) => {
+                    outputs = Some(gs_outputs);
+                    rectangles = Some((module, words));
+                }
+                Err(e) => tracing::warn!(pipeline = hash, "no rectangle stage: rectangles draw as triangles ({e})"),
+            }
+        }
     }
     converted.sort_by_key(|c| c.0);
     let mut spirv_words = Vec::new();
@@ -388,6 +410,10 @@ pub(crate) fn make_graphics(
         modules.push((stage, module));
         spirv_words.push(words);
         graphics_stages.push(graphics_stage);
+    }
+    if let Some((module, words)) = rectangles {
+        modules.push((S::GEOMETRY, module));
+        spirv_words.push(words);
     }
     let layout = gpu
         .create_layout_from_plan(
@@ -433,6 +459,10 @@ pub(crate) fn make_graphics(
     }
     Ok(graphics)
 }
+
+/// The pipeline topology type of the console's rectangle lists (draw
+/// topology 17): three corners a rectangle.
+const RECTANGLES: u32 = 19;
 
 /// The binding the vertex inputs the input layout does not feed read from:
 /// a buffer of zeros (stride 0), bound by the executor.
