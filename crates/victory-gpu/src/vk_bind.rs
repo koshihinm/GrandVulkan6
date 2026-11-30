@@ -58,6 +58,8 @@ pub(crate) struct Bindings {
     sampler_heap: Option<VisibleHeap>,
     /// Slots encoded since the start, for the log.
     pub(crate) encoded: u64,
+    /// Of those, slots found changed by [`Bindings::refresh`].
+    pub(crate) refreshed: u64,
     /// Which sets (`true`: samplers) had their elements past the heap filled.
     filled: Vec<bool>,
     /// The view heap's strides and format kinds
@@ -66,6 +68,9 @@ pub(crate) struct Bindings {
     /// The view heap's slots that name each resource (by its object), for
     /// encoding them again when its image is replaced.
     by_resource: HashMap<usize, std::collections::HashSet<u32>>,
+    /// The bytes of the slots [`Bindings::refresh`] looked at, as last
+    /// encoded: (samplers, slot) to the slot's descriptor bytes.
+    raw: HashMap<(bool, u32), [u8; 32]>,
 }
 
 impl Bindings {
@@ -120,9 +125,11 @@ impl Bindings {
             view_heap: None,
             sampler_heap: None,
             encoded: 0,
+            refreshed: 0,
             filled: Vec::new(),
             strides,
             by_resource: HashMap::new(),
+            raw: HashMap::new(),
         })
     }
 
@@ -241,6 +248,33 @@ impl Bindings {
         }
         self.write(&pending);
         let _ = before;
+    }
+
+    /// Encodes again the slots `first..first + count` of the bound view
+    /// heap (`samplers`: sampler heap) whose descriptor bytes changed since
+    /// they were last looked at here. Titles fill descriptor tables by
+    /// copying descriptors as plain memory too (per-frame rings), which no
+    /// call reports: the slots a draw's tables point at are looked at before
+    /// it runs.
+    pub(crate) fn refresh(&mut self, samplers: bool, first: u32, count: u32, memory: &mut TitleMemory, images: &mut dyn Images) {
+        let Some(heap) = (if samplers { self.sampler_heap } else { self.view_heap }) else { return };
+        let step = if samplers { 16 } else { 32 };
+        let end = first.saturating_add(count).min(heap.count).min(self.usable(samplers));
+        let mut changed = Vec::new();
+        for i in first..end {
+            let mut raw = [0u8; 32];
+            if !crate::memory::read_into((heap.start + u64::from(i) * step) as *const u8, &mut raw[..step as usize]) {
+                continue;
+            }
+            if self.raw.get(&(samplers, i)) != Some(&raw) {
+                self.raw.insert((samplers, i), raw);
+                changed.push(i);
+            }
+        }
+        if !changed.is_empty() {
+            self.refreshed += changed.len() as u64;
+            self.encode(heap, changed.into_iter(), memory, images);
+        }
     }
 
     /// The slots a title heap may fill: every sampler; every view but the

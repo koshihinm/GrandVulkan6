@@ -641,6 +641,8 @@ impl Exec {
         }
         let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
         bindings.update(heaps, &mut memory, self);
+        let hosts: Vec<&victory_shader::emit::HostShader> = g.stages.iter().map(|s| &*s.host).collect();
+        refresh_tables(&mut bindings, &mut memory, self, &hosts, roots, heaps);
         // Each stage's user data at its place in the push constants.
         let mut push = vec![0u32; g.user_data_dwords as usize];
         let mut biased = Vec::new();
@@ -863,6 +865,7 @@ impl Exec {
         }
         let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
         bindings.update(heaps, &mut memory, self);
+        refresh_tables(&mut bindings, &mut memory, self, &[&*compute.host], roots, heaps);
         let gpu = self.gpu;
         let device = &gpu.device;
         let host = &compute.host;
@@ -1286,6 +1289,7 @@ impl Exec {
                 dispatched = self.stats.dispatched,
                 drawn = self.stats.drawn,
                 uploads = self.stats.uploads,
+                slots_refreshed = self.bindings.as_ref().map_or(0, |b| b.refreshed),
                 uploaded_mib = self.stats.uploaded_bytes >> 20,
                 not_run = self.stats.not_run,
                 imported_mib = self.memory.as_ref().map_or(0, |m| m.imported_bytes() >> 20),
@@ -1538,6 +1542,41 @@ pub(crate) fn probe(resource: This) -> Option<(u64, [u8; 4])> {
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
     let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
+}
+
+/// Slots from a descriptor table's start looked at before a draw or
+/// dispatch that reads the table (the tables' lengths are not known here).
+const TABLE_WINDOW: u32 = 64;
+
+/// Brings up to date the heap slots the descriptor tables of `hosts` point
+/// at (from `roots`): see [`Bindings::refresh`].
+fn refresh_tables(
+    bindings: &mut Bindings,
+    memory: &mut TitleMemory,
+    images: &mut dyn Images,
+    hosts: &[&victory_shader::emit::HostShader],
+    roots: &HashMap<u32, Root>,
+    heaps: &[usize],
+) {
+    let mut seen: Vec<u64> = Vec::new();
+    for u in hosts.iter().flat_map(|h| h.user_data.iter()) {
+        if !matches!(u.root, victory_shader::RootType::Table) {
+            continue;
+        }
+        let Some(table) = roots.get(&u32::from(u.slot)).map(|r| r.table).filter(|&t| t != 0) else { continue };
+        if seen.contains(&table) {
+            continue;
+        }
+        seen.push(table);
+        let Some(heap) = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
+            let step = if h.samplers { 16 } else { 32 };
+            (h.start..h.start + u64::from(h.count) * step).contains(&table)
+        }) else {
+            continue;
+        };
+        let step = if heap.samplers { 16 } else { 32 };
+        bindings.refresh(heap.samplers, ((table - heap.start) / step) as u32, TABLE_WINDOW, memory, images);
+    }
 }
 
 /// The user data of `host`: each dword from the root argument that fills it.
@@ -1969,6 +2008,25 @@ mod tests {
         assert_eq!(exec.stats.dispatched, 1);
         let (data, _) = crate::resource::buffer_bytes(buffer).unwrap();
         // SAFETY: the buffer's first 64 words; the card is done (waited for).
+        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        assert_eq!(written, vec![7; 64]);
+
+        // The descriptor copied as plain memory into slot 5 (no call says
+        // so), after the heap was taken in: the table there still reaches
+        // the buffer.
+        // SAFETY: both slots lie in the heap; the buffer's 64 words.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot as *const u8, (heap_start + 5 * 32) as *mut u8, 32);
+            std::ptr::write_bytes(data, 0, 256);
+        }
+        exec.run(&[
+            Cmd::Heaps(vec![heap as usize]),
+            Cmd::Pipeline(pipeline),
+            Cmd::Table { compute: true, slot: 0, handle: heap_start + 5 * 32 },
+            Cmd::Dispatch { x: 1, y: 1, z: 1 },
+        ])
+        .unwrap();
+        // SAFETY: as above.
         let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
         assert_eq!(written, vec![7; 64]);
     }
