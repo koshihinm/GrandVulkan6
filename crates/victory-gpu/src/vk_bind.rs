@@ -404,6 +404,16 @@ impl Bindings {
                     _ => Encoded::Null,
                 }
             }
+            Some(View::Placed(unordered, resource_desc, d)) => {
+                // A texture in title memory: viewed through the resource
+                // object standing for it.
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                let Some(texture) = crate::resource::placed_texture(address, resource_desc) else {
+                    return Encoded::Null;
+                };
+                let words: Option<&[u32; 10]> = d[..10].try_into().ok();
+                self.view_of(texture as usize, words, *unordered, memory, images)
+            }
             _ => Encoded::Null,
         }
     }

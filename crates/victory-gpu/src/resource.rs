@@ -848,6 +848,76 @@ pub(crate) fn describe(this: This) -> Option<ResourceDesc> {
     (!this.is_null()).then(|| resource(this).desc)
 }
 
+/// The textures views of placed memory name (device methods 0x230 and
+/// 0x238): the title made no resource object for them, only a resource
+/// description and an address. Each address gets one resource object over
+/// that memory, made on first use and kept for the run (its description
+/// follows the latest view's), so the host's images, uploads and views
+/// treat it as any other texture. By address.
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The resource object standing for the texture at `address` with the
+/// resource description `words`; `None` for buffers, a null address, or a
+/// description with no footprint.
+pub(crate) fn placed_texture(address: u64, words: &[u32; 14]) -> Option<This> {
+    const _: () = assert!(size_of::<ResourceDesc>() == size_of::<[u32; 14]>());
+    // SAFETY: both are 56 plain bytes; the read is unaligned.
+    let desc: ResourceDesc = unsafe { std::ptr::read_unaligned(words.as_ptr().cast()) };
+    if address == 0 || desc.dimension == BUFFER || footprint(&desc).is_none() {
+        return None;
+    }
+    let mut placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = placed.get(&address) {
+        let r = at as *mut Resource;
+        // SAFETY: kept for the run; the description is replaced under the
+        // lock, as a new texture placed at the same address.
+        unsafe {
+            if !same_desc(&(*r).desc, &desc) {
+                (*r).desc = desc;
+            }
+        }
+        return Some(at as This);
+    }
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let resource = Box::new(Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        desc,
+        heap: DEFAULT,
+        heap_flags: 0,
+        backing: Backing::Address(address as *mut u8),
+    });
+    let at = Box::into_raw(resource) as usize;
+    placed.insert(address, at);
+    Some(at as This)
+}
+
+/// Whether two descriptions are the same, byte for byte.
+fn same_desc(a: &ResourceDesc, b: &ResourceDesc) -> bool {
+    a.dimension == b.dimension
+        && a.alignment == b.alignment
+        && a.width == b.width
+        && a.height == b.height
+        && a.depth_or_array_size == b.depth_or_array_size
+        && a.mip_levels == b.mip_levels
+        && a.format == b.format
+        && a.sample_count == b.sample_count
+        && a.sample_quality == b.sample_quality
+        && a.layout == b.layout
+        && a.flags == b.flags
+}
+
+/// The placed textures made so far (for the report).
+pub(crate) fn placed_textures() -> usize {
+    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// A texture's title memory and description; `None` for buffers.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
@@ -1311,6 +1381,32 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A placed view's texture: one resource object per address, over
+    /// that memory, its description following the latest view's; buffers
+    /// have none.
+    #[test]
+    fn placed_textures_are_one_resource_per_address() {
+        let mut words = [0u32; 14];
+        words[0] = 3; // 2D
+        words[4] = 64; // width
+        words[6] = 32; // height
+        words[7] = 1 | 1 << 16; // one layer, one mip
+        words[8] = 28; // R8G8B8A8_UNORM
+        words[9] = 1; // one sample
+        let address = 0x7_0000_0000;
+        let a = placed_texture(address, &words).unwrap();
+        assert_eq!(placed_texture(address, &words), Some(a));
+        let (data, desc) = texture_memory(a).unwrap();
+        assert_eq!(data as u64, address);
+        assert_eq!((desc.width, desc.height, desc.format), (64, 32, 28));
+        words[4] = 128;
+        assert_eq!(placed_texture(address, &words), Some(a));
+        assert_eq!(describe(a).unwrap().width, 128);
+        assert_ne!(placed_texture(address + 0x10000, &words), Some(a));
+        words[0] = BUFFER;
+        assert_eq!(placed_texture(address + 0x20000, &words), None);
+    }
 
     type Release = extern "system" fn(This) -> u32;
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;

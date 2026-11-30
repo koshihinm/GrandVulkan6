@@ -1525,6 +1525,13 @@ impl Exec {
                         crate::descriptor::View::Shader(r, _)
                         | crate::descriptor::View::Unordered(r, _, _),
                     ) => Some(r),
+                    Some(crate::descriptor::View::Placed(_, r, d)) if r[0] != 1 => {
+                        crate::resource::placed_texture(
+                            u64::from(d[10]) | u64::from(d[11]) << 32,
+                            &r,
+                        )
+                        .map(|t| t as usize)
+                    }
                     _ => None,
                 };
                 let summary = match &view {
@@ -2653,6 +2660,12 @@ pub(crate) fn work_report() -> Vec<String> {
     let mut lines = vec![
         format!("run: {:?}", t.run),
         format!("skipped: {:?}", t.skipped),
+        format!(
+            "images: {} ({} of them textures in placed memory), refused {}",
+            exec.images.len(),
+            crate::resource::placed_textures(),
+            exec.refused.len()
+        ),
     ];
     let mut targets: Vec<(String, u64)> = t.targets.into_iter().collect();
     targets.sort_by_key(|x| std::cmp::Reverse(x.1));
