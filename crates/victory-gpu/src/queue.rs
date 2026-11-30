@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
-
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -38,24 +37,6 @@ struct Queue {
     desc: QueueDesc,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
@@ -225,7 +206,8 @@ impl Written {
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now =
+                    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
@@ -251,7 +233,10 @@ impl Written {
 fn gpu_load() -> u64 {
     static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LOAD.get_or_init(|| {
-        let ms = std::env::var("VICTORY_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ms = std::env::var("VICTORY_GPU_LOAD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         ms * (TIMESTAMP_FREQUENCY / 1000)
     })
 }
@@ -303,12 +288,21 @@ extern "system" fn present(
     // shortcut: one plane; an overlay plane (the interface, on Series S) is
     // not composed over it yet.
     // SAFETY: the title passes `planes` plane descriptions.
-    let first = if planes > 0 { unsafe { plane_parameters.as_ref() } } else { None };
+    let first = if planes > 0 {
+        unsafe { plane_parameters.as_ref() }
+    } else {
+        None
+    };
     let shown = first
         .filter(|p| p.count > 0 && !p.resources.is_null())
         // SAFETY: the plane lists `count` resources.
         .and_then(|p| crate::vk_exec::presented(unsafe { *p.resources }));
-    if frame.is_power_of_two() {
+    // The frame report (`VICTORY_VK_REPORT=0`: none): at frames 1, 2, 4..
+    // and every 1024th.
+    static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let report =
+        *REPORT.get_or_init(|| std::env::var_os("VICTORY_VK_REPORT").is_none_or(|v| v != "0"));
+    if report && (frame.is_power_of_two() || frame.is_multiple_of(1024)) {
         // What drew it: clears, draws as a target, copies and uploads.
         let resource = first
             .filter(|p| p.count > 0 && !p.resources.is_null())
@@ -331,17 +325,20 @@ extern "system" fn present(
         for line in crate::vk_exec::targets_report() {
             tracing::info!(frame, "drawn to: {line}");
         }
+        // What ran and what was skipped since the last report, and why.
+        for line in crate::vk_exec::work_report() {
+            tracing::info!(frame, "Vulkan work: {line}");
+        }
     }
     if let Some(host) = crate::vk::host() {
-        host.present_from(shown.map(|(image, size, _)| (image, size)), [0.0, 0.0, 0.0, 1.0]);
+        host.present_from(
+            shown.map(|(image, size, _)| (image, size)),
+            [0.0, 0.0, 0.0, 1.0],
+        );
     }
     called.end();
     S_OK
 }
-
-
-
-
 
 /// A run of destination pages: how they are mapped (0 pool pages from
 /// `start` on, 1 pool page `start` each, 2 unmapped, 3 left as they are)
@@ -425,7 +422,9 @@ extern "system" fn copy_page_mappings(
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
     }
     S_OK
 }
@@ -558,7 +557,10 @@ mod tests {
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
         let (start, end) = (0xd_0419_6698, 0xd_0419_6690);
-        assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
+        assert_eq!(
+            as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000),
+            4_000_000
+        );
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);
     }

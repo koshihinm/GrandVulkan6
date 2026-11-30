@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use ash::vk;
-use victory_gpu::vk_graphics::GraphicsDesc;
 use victory_gpu::vk_gpu::Gpu;
+use victory_gpu::vk_graphics::GraphicsDesc;
 use victory_gpu::vk_layout::DEFAULT_MAX_UNBOUNDED;
 use victory_gpu::vk_memory::{Allocator, Location, VkBuffer};
 use victory_gpu::vk_root::{self, Param, ParamKind, Visibility};
@@ -599,6 +599,275 @@ fn a_triangle_is_drawn_with_dynamic_rendering_and_read_back() {
     }
 }
 
+/// A colour and a depth target, two pipelines, the pixels and depths read
+/// back: the first draw (left half, depth write on) passes against the
+/// cleared 1.0 and writes 0.0; the second (whole target, depth write off,
+/// LESS) is rejected where the first wrote and passes elsewhere.
+#[test]
+fn a_triangle_is_depth_tested_against_a_depth_target_and_read_back() {
+    let Some(host) = headless() else {
+        println!("no Vulkan device: skipped");
+        return;
+    };
+    let memory = Allocator::new(&host);
+    let device = &host.device;
+    const W: u32 = 32;
+    const H: u32 = 16;
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let depth_format = vk::Format::D32_SFLOAT;
+
+    let layout_info = vk::PipelineLayoutCreateInfo::default();
+    // SAFETY: a plain creation; destroyed below.
+    let layout = unsafe { device.create_pipeline_layout(&layout_info, None).unwrap() };
+    let vs = fullscreen_vertex();
+    let red = constant_fragment([1.0, 0.0, 0.0, 1.0]);
+    let green = constant_fragment([0.0, 1.0, 0.0, 1.0]);
+    let formats = [format];
+    let mut first = GraphicsDesc::simple(&vs, &red, layout, &formats);
+    first.depth_format = depth_format;
+    first.depth_test = true;
+    first.depth_write = true;
+    first.depth_compare = vk::CompareOp::LESS;
+    let mut second = GraphicsDesc::simple(&vs, &green, layout, &formats);
+    second.depth_format = depth_format;
+    second.depth_test = true;
+    second.depth_write = false;
+    second.depth_compare = vk::CompareOp::LESS;
+    let first = host.create_graphics(&first).unwrap();
+    let second = host.create_graphics(&second).unwrap();
+
+    let target = |format, usage, aspect| {
+        let image = memory
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: W,
+                        height: H,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                Location::DeviceLocal,
+            )
+            .unwrap();
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(1)
+            .layer_count(1);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(range);
+        // SAFETY: valid description; destroyed below.
+        let view = unsafe { device.create_image_view(&view_info, None).unwrap() };
+        (image, view, range)
+    };
+    let (color, color_view, color_range) = target(
+        format,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        vk::ImageAspectFlags::COLOR,
+    );
+    let (depth, depth_view, depth_range) = target(
+        depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH,
+    );
+    let texels = u64::from(W * H * 4);
+    let readback = memory
+        .create_buffer(
+            texels * 2,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            Location::Readback,
+        )
+        .unwrap();
+
+    let mut commands = host.create_command_context().unwrap();
+    // SAFETY: the context is recording; every handle lives until the wait.
+    unsafe {
+        let to_draw = [
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .image(color.image)
+                .subresource_range(color_range),
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .image(depth.image)
+                .subresource_range(depth_range),
+        ];
+        device.cmd_pipeline_barrier2(
+            commands.buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_draw),
+        );
+        let colors = [vk::RenderingAttachmentInfo::default()
+            .image_view(color_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            })];
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            });
+        let whole = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: W,
+                height: H,
+            },
+        };
+        device.cmd_begin_rendering(
+            commands.buffer,
+            &vk::RenderingInfo::default()
+                .render_area(whole)
+                .layer_count(1)
+                .color_attachments(&colors)
+                .depth_attachment(&depth_attachment),
+        );
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        device.cmd_set_viewport(commands.buffer, 0, &[viewport]);
+        let mut left = whole;
+        left.extent.width = W / 2;
+        device.cmd_bind_pipeline(
+            commands.buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            first.pipeline,
+        );
+        device.cmd_set_scissor(commands.buffer, 0, &[left]);
+        device.cmd_draw(commands.buffer, 3, 1, 0, 0);
+        device.cmd_bind_pipeline(
+            commands.buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            second.pipeline,
+        );
+        device.cmd_set_scissor(commands.buffer, 0, &[whole]);
+        device.cmd_draw(commands.buffer, 3, 1, 0, 0);
+        device.cmd_end_rendering(commands.buffer);
+
+        let to_copy = [
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .image(color.image)
+                .subresource_range(color_range),
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .image(depth.image)
+                .subresource_range(depth_range),
+        ];
+        device.cmd_pipeline_barrier2(
+            commands.buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
+        );
+        let extent = vk::Extent3D {
+            width: W,
+            height: H,
+            depth: 1,
+        };
+        let region = |aspect, offset| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(aspect)
+                        .layer_count(1),
+                )
+                .image_extent(extent)
+        };
+        device.cmd_copy_image_to_buffer(
+            commands.buffer,
+            color.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback.buffer,
+            &[region(vk::ImageAspectFlags::COLOR, 0)],
+        );
+        device.cmd_copy_image_to_buffer(
+            commands.buffer,
+            depth.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback.buffer,
+            &[region(vk::ImageAspectFlags::DEPTH, texels)],
+        );
+        commands.end().unwrap();
+    }
+    host.submit_command_buffers(&[commands.buffer]).unwrap();
+
+    let mut bytes = vec![0u8; (texels * 2) as usize];
+    readback.read(0, &mut bytes).unwrap();
+    let pixel = |x: u32, y: u32| {
+        let i = ((y * W + x) * 4) as usize;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    };
+    let depth_at = |x: u32, y: u32| {
+        let i = (texels + u64::from((y * W + x) * 4)) as usize;
+        f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+    };
+    for y in [0, H / 2, H - 1] {
+        for x in [0, W / 4, W / 2 - 1] {
+            assert_eq!(pixel(x, y), [255, 0, 0, 255], "first draw kept at {x},{y}");
+            assert_eq!(depth_at(x, y), 0.0, "first draw's depth at {x},{y}");
+        }
+        for x in [W / 2, W - 1] {
+            assert_eq!(pixel(x, y), [0, 255, 0, 255], "second draw at {x},{y}");
+            assert_eq!(depth_at(x, y), 1.0, "cleared depth kept at {x},{y}");
+        }
+    }
+
+    // SAFETY: the work was waited for.
+    unsafe {
+        device.destroy_image_view(color_view, None);
+        device.destroy_image_view(depth_view, None);
+        device.destroy_pipeline_layout(layout, None);
+    }
+}
+
 /// A console compute program (`s_endpgm` alone), through the whole chain:
 /// the translator's DXIL, `dxil-spirv`'s SPIR-V, a Vulkan compute pipeline,
 /// a dispatch. Skips without a device or without the converter
@@ -627,7 +896,10 @@ fn a_console_compute_program_runs_through_dxil_spirv() {
         vgprs: 1,
         layout: vec![],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [64, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
@@ -644,7 +916,11 @@ fn a_console_compute_program_runs_through_dxil_spirv() {
     let shader = victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
 
     // SAFETY: a plain query.
-    let limits = unsafe { host.instance.get_physical_device_properties(host.physical_device) }.limits;
+    let limits = unsafe {
+        host.instance
+            .get_physical_device_properties(host.physical_device)
+    }
+    .limits;
     let compute = host
         .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, None)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -665,7 +941,9 @@ fn a_console_compute_program_runs_through_dxil_spirv() {
 fn a_table_store_becomes_a_pipeline_over_the_heap() {
     use victory_shader::emit::spirv::{self, Api};
     use victory_shader::native::{ComputeIo, NativeProgram, RootParam, StageIo};
-    use victory_shader::{Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure};
+    use victory_shader::{
+        Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure,
+    };
 
     let Some(host) = headless() else {
         eprintln!("no Vulkan device; skipped");
@@ -677,12 +955,27 @@ fn a_table_store_becomes_a_pipeline_over_the_heap() {
     };
     // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0; v_lshlrev_b32 v3, 2, v0;
     // buffer_store_dword v1, v3, s[8:11], 0 offen; s_endpgm
-    let words = [0xBE81_0380u32, 0xF408_0200, 0xFA00_0000, 0x3406_0082, 0xE070_1000, 0x8002_0103, 0xBF81_0000];
+    let words = [
+        0xBE81_0380u32,
+        0xF408_0200,
+        0xFA00_0000,
+        0x3406_0082,
+        0xE070_1000,
+        0x8002_0103,
+        0xBF81_0000,
+    ];
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
         vgprs: 4,
-        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
         used: vec![UsedResource {
             kind: ResourceType::Uav,
             root: RootType::Table,
@@ -693,7 +986,10 @@ fn a_table_store_becomes_a_pipeline_over_the_heap() {
             user_data: 0,
             slot: 0,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2,
+            threads: [64, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
@@ -709,17 +1005,36 @@ fn a_table_store_becomes_a_pipeline_over_the_heap() {
     let shader = victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
 
     // Without the heaps' sets the converter refuses the heap access.
-    let refused = spirv::convert(&api, &shader.dxil, None, Some(&spirv::BindingMap::default())).unwrap_err();
-    assert!(refused.to_string().contains("space 4294967295"), "{refused}");
+    let refused = spirv::convert(
+        &api,
+        &shader.dxil,
+        None,
+        Some(&spirv::BindingMap::default()),
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("space 4294967295"),
+        "{refused}"
+    );
 
     let Some(heap) = host.create_heap_layouts().unwrap() else {
         eprintln!("no descriptor indexing; skipped");
         return;
     };
     // SAFETY: a plain query.
-    let limits = unsafe { host.instance.get_physical_device_properties(host.physical_device) }.limits;
+    let limits = unsafe {
+        host.instance
+            .get_physical_device_properties(host.physical_device)
+    }
+    .limits;
     let compute = host
-        .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, Some(&heap))
+        .create_compute_from_host_shader(
+            &api,
+            &shader,
+            false,
+            limits.max_push_constants_size,
+            Some(&heap),
+        )
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(compute.pipeline != vk::Pipeline::null());
 }

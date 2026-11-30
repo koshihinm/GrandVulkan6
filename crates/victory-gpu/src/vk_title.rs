@@ -89,16 +89,34 @@ pub(crate) struct Graphics {
 impl Graphics {
     /// The pipeline for targets of `colors` and `depth`, made if need be;
     /// `None` if Vulkan refuses it.
-    pub(crate) fn pipeline(&self, gpu: &Gpu, colors: &[ash::vk::Format], depth: ash::vk::Format) -> Option<ash::vk::Pipeline> {
+    pub(crate) fn pipeline(
+        &self,
+        gpu: &Gpu,
+        colors: &[ash::vk::Format],
+        depth: ash::vk::Format,
+    ) -> Option<ash::vk::Pipeline> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         *made.entry((colors.to_vec(), depth)).or_insert_with(|| {
             let stages: Vec<_> = self.modules.iter().map(|(s, m)| (*s, m.handle)).collect();
             let vertex = (&self.vertex_bindings[..], &self.vertex_attributes[..]);
-            match gpu.create_title_graphics(&stages, self.layout.pipeline_layout, &self.state, vertex, colors, depth) {
+            match gpu.create_title_graphics(
+                &stages,
+                self.layout.pipeline_layout,
+                &self.state,
+                vertex,
+                colors,
+                depth,
+            ) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let written = self.write_refused(colors, depth);
-                    tracing::warn!(pipeline = self.hash, ?colors, ?depth, written, "a graphics pipeline was refused ({e:?})");
+                    tracing::warn!(
+                        pipeline = self.hash,
+                        ?colors,
+                        ?depth,
+                        written,
+                        "a graphics pipeline was refused ({e:?})"
+                    );
                     None
                 }
             }
@@ -116,19 +134,27 @@ impl Graphics {
             return String::new();
         }
         written.push(self.hash.clone());
-        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_VK_REFUSED").unwrap_or_else(|| "vulkan-refused".into()));
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("VICTORY_VK_REFUSED").unwrap_or_else(|| "vulkan-refused".into()),
+        );
         if std::fs::create_dir_all(&dir).is_err() {
             return String::new();
         }
         for (i, ((stage, _), words)) in self.modules.iter().zip(&self.spirv).enumerate() {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let _ = std::fs::write(dir.join(format!("{}-{i}-{:?}.spv", self.hash, stage)), bytes);
+            let _ = std::fs::write(
+                dir.join(format!("{}-{i}-{:?}.spv", self.hash, stage)),
+                bytes,
+            );
         }
         let state = format!(
             "colors {colors:?}\ndepth {depth:?}\nmesh {}\nuser data dwords {}\npush offsets {:?}\n{:#?}\n",
             self.mesh,
             self.user_data_dwords,
-            self.stages.iter().map(|s| s.push_offset).collect::<Vec<_>>(),
+            self.stages
+                .iter()
+                .map(|s| s.push_offset)
+                .collect::<Vec<_>>(),
             self.state
         );
         let _ = std::fs::write(dir.join(format!("{}-state.txt", self.hash)), state);
@@ -152,24 +178,55 @@ static GRAPHICS: Mutex<Option<HashMap<usize, Arc<Graphics>>>> = Mutex::new(None)
 /// Registers a graphics pipeline made elsewhere (tests).
 #[cfg(test)]
 pub(crate) fn register_graphics(pipeline: usize, graphics: Graphics) {
-    GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pipeline, Arc::new(graphics));
+    GRAPHICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(pipeline, Arc::new(graphics));
+}
+
+/// Why the title's pipelines that could not be made were not, by pipeline.
+static FAILED: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+
+/// Why the title's `pipeline` could not be made, if it could not.
+pub(crate) fn failed(pipeline: usize) -> Option<String> {
+    FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&pipeline)
+        .cloned()
 }
 
 /// What the graphics pipeline for the title's `pipeline` is made from, if
 /// it is made.
 pub(crate) fn graphics(pipeline: usize) -> Option<Arc<Graphics>> {
-    GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&pipeline).cloned()
+    GRAPHICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&pipeline)
+        .cloned()
 }
 
 /// The compute pipeline made for the title's `pipeline`, if it is made.
 pub(crate) fn compute(pipeline: usize) -> Option<Arc<Compute>> {
-    COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&pipeline).cloned()
+    COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&pipeline)
+        .cloned()
 }
 
 /// Registers a compute pipeline made elsewhere (tests).
 #[cfg(test)]
 pub(crate) fn register(pipeline: usize, compute: Compute) {
-    COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pipeline, Arc::new(compute));
+    COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(pipeline, Arc::new(compute));
 }
 
 /// Hands `shaders`, the title's `pipeline` just bound for the first time,
@@ -197,7 +254,10 @@ pub(crate) fn bound(pipeline: usize, shaders: &[Arc<Shader>]) {
         started.ok().map(|_| Mutex::new(send))
     });
     if let Some(send) = worker {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Job { pipeline, shaders: shaders.to_vec() });
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Job {
+            pipeline,
+            shaders: shaders.to_vec(),
+        });
     }
 }
 
@@ -228,7 +288,11 @@ impl Tally {
         if self.pipelines.is_power_of_two() || self.pipelines.is_multiple_of(256) {
             let mut reasons: Vec<(&String, &u64)> = self.reasons.iter().collect();
             reasons.sort_by(|a, b| b.1.cmp(a.1));
-            let reasons: Vec<String> = reasons.iter().take(4).map(|(why, n)| format!("{n}x {why}")).collect();
+            let reasons: Vec<String> = reasons
+                .iter()
+                .take(4)
+                .map(|(why, n)| format!("{n}x {why}"))
+                .collect();
             tracing::info!(
                 pipelines = self.pipelines,
                 compute_made = self.compute,
@@ -243,18 +307,24 @@ impl Tally {
 
 fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
     // SAFETY: a plain query.
-    let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+    let limits = unsafe {
+        gpu.instance
+            .get_physical_device_properties(gpu.physical_device)
+    }
+    .limits;
     let heap = crate::vk_heap::layouts(gpu);
     let mut translated: HashMap<String, Result<Arc<HostShader>, String>> = HashMap::new();
     let mut tally = Tally::default();
     while let Ok(job) = jobs.recv() {
-        let result = (|| {
+        let result: Result<bool, String> = (|| {
             let mut hosts = Vec::new();
             for shader in &job.shaders {
                 let host = translated
                     .entry(shader.hash.clone())
                     .or_insert_with(|| {
-                        victory_shader::emit::translate(shader.container()).map(Arc::new).map_err(|e| short(&e.to_string()))
+                        victory_shader::emit::translate(shader.container())
+                            .map(Arc::new)
+                            .map_err(|e| short(&e.to_string()))
                     })
                     .clone()
                     .map_err(|e| format!("{} does not translate: {e}", shader.stage))?;
@@ -263,23 +333,45 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
             match hosts.as_slice() {
                 [only] if matches!(only.stage, HwStage::Cs) => {
                     let compute = gpu
-                        .create_compute_from_host_shader(&api, only, false, limits.max_push_constants_size, heap)
+                        .create_compute_from_host_shader(
+                            &api,
+                            only,
+                            false,
+                            limits.max_push_constants_size,
+                            heap,
+                        )
                         .map_err(|e| short(&format!("compute: {e}")))?;
                     COMPUTE
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get_or_insert_with(HashMap::new)
-                        .insert(job.pipeline, Arc::new(Compute { pipeline: compute, host: only.clone(), hash: job.shaders[0].hash.clone() }));
+                        .insert(
+                            job.pipeline,
+                            Arc::new(Compute {
+                                pipeline: compute,
+                                host: only.clone(),
+                                hash: job.shaders[0].hash.clone(),
+                            }),
+                        );
                     Ok(true)
                 }
                 stages => {
                     let Some(state) = crate::pipeline::graphics_state(job.pipeline) else {
                         for host in stages {
-                            convert(&api, host, heap.is_some()).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+                            convert(&api, host, heap.is_some())
+                                .map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
                         }
                         return Ok(false);
                     };
-                    let made = make_graphics(gpu, &api, stages, state, heap, limits.max_push_constants_size, &job.shaders[0].hash)?;
+                    let made = make_graphics(
+                        gpu,
+                        &api,
+                        stages,
+                        state,
+                        heap,
+                        limits.max_push_constants_size,
+                        &job.shaders[0].hash,
+                    )?;
                     GRAPHICS
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -289,6 +381,13 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
                 }
             }
         })();
+        if let Err(why) = &result {
+            FAILED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(job.pipeline, why.clone());
+        }
         tally.note(result);
     }
 }
@@ -320,12 +419,19 @@ pub(crate) fn make_graphics(
         });
     }
     let union = |pick: fn(&HostShader) -> &Vec<u8>| {
-        let mut all: Vec<u8> = stages.iter().flat_map(|h| pick(h).iter().copied()).collect();
+        let mut all: Vec<u8> = stages
+            .iter()
+            .flat_map(|h| pick(h).iter().copied())
+            .collect();
         all.sort_unstable();
         all.dedup();
         all
     };
-    let (root_cbvs, root_srvs, root_uavs) = (union(|h| &h.root_cbvs), union(|h| &h.root_srvs), union(|h| &h.root_uavs));
+    let (root_cbvs, root_srvs, root_uavs) = (
+        union(|h| &h.root_cbvs),
+        union(|h| &h.root_srvs),
+        union(|h| &h.root_uavs),
+    );
     let mut offsets = Vec::new();
     let mut user_data_dwords = 0;
     for host in stages {
@@ -333,15 +439,29 @@ pub(crate) fn make_graphics(
         user_data_dwords += host.user_data_dwords();
     }
     if user_data_dwords * 4 > max_push {
-        return Err(format!("user data of {user_data_dwords} dwords is more than the push constants hold"));
+        return Err(format!(
+            "user data of {user_data_dwords} dwords is more than the push constants hold"
+        ));
     }
-    let input = HostRootInput { user_data_dwords, root_cbvs: &root_cbvs, root_srvs: &root_srvs, root_uavs: &root_uavs };
-    let (params, bindings) = vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
+    let input = HostRootInput {
+        user_data_dwords,
+        root_cbvs: &root_cbvs,
+        root_srvs: &root_srvs,
+        root_uavs: &root_uavs,
+    };
+    let (params, bindings) =
+        vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
     let plan = vk_root::plan(&params).map_err(|e| e.to_string())?;
     let mapped = vk_root::map_bindings(&plan, &bindings);
-    let all_statics: Vec<_> = stages.iter().flat_map(|h| h.static_samplers.iter().cloned()).collect();
+    let all_statics: Vec<_> = stages
+        .iter()
+        .flat_map(|h| h.static_samplers.iter().cloned())
+        .collect();
     let statics = match (heap, all_statics.is_empty()) {
-        (Some(_), false) => Some(gpu.create_static_samplers(&all_statics).map_err(|e| format!("immediate samplers: {e:?}"))?),
+        (Some(_), false) => Some(
+            gpu.create_static_samplers(&all_statics)
+                .map_err(|e| format!("immediate samplers: {e:?}"))?,
+        ),
         _ => None,
     };
     let mut modules = Vec::new();
@@ -359,13 +479,21 @@ pub(crate) fn make_graphics(
         let mut map = binding_map(&plan, &mapped, heap.map(|_| crate::vk_heap::HEAP));
         for e in &mut map.entries {
             if e.class == spirv::Class::Cbv && e.space == USER_DATA_SPACE && e.register == 0 {
-                e.target = spirv::Target::Push { offset_in_words: offset };
+                e.target = spirv::Target::Push {
+                    offset_in_words: offset,
+                };
             }
         }
         if statics.is_some() && !host.static_samplers.is_empty() {
-            map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
+            map.static_samplers = Some((
+                crate::vk_heap::STATIC_SAMPLER_SET,
+                host.static_samplers.len() as u32,
+            ));
             // After the samplers of the stages before it.
-            map.static_sampler_base = stages[..i].iter().map(|h| h.static_samplers.len() as u32).sum();
+            map.static_sampler_base = stages[..i]
+                .iter()
+                .map(|h| h.static_samplers.len() as u32)
+                .sum();
         }
         let pixel = host.stage == HwStage::Ps;
         map.record_outputs = !pixel;
@@ -373,34 +501,61 @@ pub(crate) fn make_graphics(
         if pixel {
             map.link_inputs = outputs.clone();
         }
-        let words = spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+        let words = spirv::convert(api, &host.dxil, None, Some(&map))
+            .map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
         if !pixel {
             outputs = Some(spirv::recorded_outputs());
         }
         if host.stage == HwStage::Vs {
             vertex_inputs = spirv::recorded_inputs();
         }
-        let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
-        converted.push((i, stage, module, words, GraphicsStage { host: host.clone(), push_offset: offset }));
+        let module = gpu
+            .create_shader_module(&words)
+            .map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
+        converted.push((
+            i,
+            stage,
+            module,
+            words,
+            GraphicsStage {
+                host: host.clone(),
+                push_offset: offset,
+            },
+        ));
         // A pipeline for the console's rectangle lists (topology type 19):
         // the geometry stage that completes each rectangle from the three
         // vertices the vertex stage made, between it and the pixel stage.
         if host.stage == HwStage::Vs && state.topology == RECTANGLES {
-            let ps = stages.iter().find(|h| h.stage == HwStage::Ps).map(|h| &h.dxil[..]);
+            let ps = stages
+                .iter()
+                .find(|h| h.stage == HwStage::Ps)
+                .map(|h| &h.dxil[..]);
             // Without it (a vertex stage the translator cannot complete
             // rectangles for), each rectangle draws as its one triangle.
-            let made = victory_shader::emit::rect_list_gs(&host.dxil, ps).map_err(|e| e.to_string()).and_then(|gs| {
-                let map = spirv::BindingMap { record_outputs: true, link_inputs: outputs.clone(), ..Default::default() };
-                let words = spirv::convert(api, &gs, None, Some(&map)).map_err(|e| e.to_string())?;
-                let module = gpu.create_shader_module(&words).map_err(|e| format!("{e:?}"))?;
-                Ok((module, words, spirv::recorded_outputs()))
-            });
+            let made = victory_shader::emit::rect_list_gs(&host.dxil, ps)
+                .map_err(|e| e.to_string())
+                .and_then(|gs| {
+                    let map = spirv::BindingMap {
+                        record_outputs: true,
+                        link_inputs: outputs.clone(),
+                        ..Default::default()
+                    };
+                    let words =
+                        spirv::convert(api, &gs, None, Some(&map)).map_err(|e| e.to_string())?;
+                    let module = gpu
+                        .create_shader_module(&words)
+                        .map_err(|e| format!("{e:?}"))?;
+                    Ok((module, words, spirv::recorded_outputs()))
+                });
             match made {
                 Ok((module, words, gs_outputs)) => {
                     outputs = Some(gs_outputs);
                     rectangles = Some((module, words));
                 }
-                Err(e) => tracing::warn!(pipeline = hash, "no rectangle stage: rectangles draw as triangles ({e})"),
+                Err(e) => tracing::warn!(
+                    pipeline = hash,
+                    "no rectangle stage: rectangles draw as triangles ({e})"
+                ),
             }
         }
     }
@@ -451,9 +606,14 @@ pub(crate) fn make_graphics(
         made: Mutex::new(HashMap::new()),
     };
     // The state's own formats, made now.
-    let colors: Vec<ash::vk::Format> =
-        graphics.state.targets.iter().map(|&f| crate::vk_resource::format(f).unwrap_or(ash::vk::Format::UNDEFINED)).collect();
-    let depth = crate::vk_resource::format(graphics.state.depth_format).map_or(ash::vk::Format::UNDEFINED, crate::vk_resource::depth_format);
+    let colors: Vec<ash::vk::Format> = graphics
+        .state
+        .targets
+        .iter()
+        .map(|&f| crate::vk_resource::format(f).unwrap_or(ash::vk::Format::UNDEFINED))
+        .collect();
+    let depth = crate::vk_resource::format(graphics.state.depth_format)
+        .map_or(ash::vk::Format::UNDEFINED, crate::vk_resource::depth_format);
     if graphics.pipeline(gpu, &colors, depth).is_none() {
         return Err("Vulkan refused the pipeline".into());
     }
@@ -476,7 +636,10 @@ pub(crate) const ZERO_BINDING: u32 = 31;
 fn vertex_input(
     inputs: &[spirv::IoLink],
     layout: &[crate::pipeline::InputElement],
-) -> (Vec<ash::vk::VertexInputBindingDescription>, Vec<ash::vk::VertexInputAttributeDescription>) {
+) -> (
+    Vec<ash::vk::VertexInputBindingDescription>,
+    Vec<ash::vk::VertexInputAttributeDescription>,
+) {
     use ash::vk;
     // Each element's offset in its slot.
     let mut next: HashMap<u32, u32> = HashMap::new();
@@ -493,18 +656,40 @@ fn vertex_input(
     let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
     let mut attributes = Vec::new();
     for input in inputs {
-        let found = layout.iter().zip(&offsets).find(|(e, _)| e.index == input.index && e.semantic.eq_ignore_ascii_case(&input.semantic));
-        let (binding, format, offset, rate) = match found.and_then(|(e, &o)| crate::vk_resource::format(e.format).map(|f| (e, f, o))) {
+        let found = layout.iter().zip(&offsets).find(|(e, _)| {
+            e.index == input.index && e.semantic.eq_ignore_ascii_case(&input.semantic)
+        });
+        let (binding, format, offset, rate) = match found
+            .and_then(|(e, &o)| crate::vk_resource::format(e.format).map(|f| (e, f, o)))
+        {
             Some((e, format, offset)) => {
-                let rate = if e.per_instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX };
+                let rate = if e.per_instance {
+                    vk::VertexInputRate::INSTANCE
+                } else {
+                    vk::VertexInputRate::VERTEX
+                };
                 (e.slot, format, offset, rate)
             }
-            None => (ZERO_BINDING, vk::Format::R32G32B32A32_SFLOAT, 0, vk::VertexInputRate::VERTEX),
+            None => (
+                ZERO_BINDING,
+                vk::Format::R32G32B32A32_SFLOAT,
+                0,
+                vk::VertexInputRate::VERTEX,
+            ),
         };
         if !bindings.iter().any(|b| b.binding == binding) {
-            bindings.push(vk::VertexInputBindingDescription { binding, stride: 0, input_rate: rate });
+            bindings.push(vk::VertexInputBindingDescription {
+                binding,
+                stride: 0,
+                input_rate: rate,
+            });
         }
-        attributes.push(vk::VertexInputAttributeDescription { location: input.location, binding, format, offset });
+        attributes.push(vk::VertexInputAttributeDescription {
+            location: input.location,
+            binding,
+            format,
+            offset,
+        });
     }
     (bindings, attributes)
 }
@@ -519,11 +704,19 @@ fn convert(api: &Api, host: &HostShader, heap: bool) -> Result<Vec<u32>, String>
         root_srvs: &host.root_srvs,
         root_uavs: &host.root_uavs,
     };
-    let (params, bindings) = vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
+    let (params, bindings) =
+        vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
     let plan = vk_root::plan(&params).map_err(|e| e.to_string())?;
-    let mut map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.then_some(crate::vk_heap::HEAP));
+    let mut map = binding_map(
+        &plan,
+        &vk_root::map_bindings(&plan, &bindings),
+        heap.then_some(crate::vk_heap::HEAP),
+    );
     if heap && !host.static_samplers.is_empty() {
-        map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
+        map.static_samplers = Some((
+            crate::vk_heap::STATIC_SAMPLER_SET,
+            host.static_samplers.len() as u32,
+        ));
     }
     spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| e.to_string())
 }
@@ -536,7 +729,9 @@ fn short(why: &str) -> String {
     let mut digits = false;
     for c in why.chars().take(240) {
         if c.is_ascii_digit() || (c == '-' && out.ends_with("result ")) {
-            let kept = ["space ", "kind ", "result ", "result -"].iter().any(|k| out.ends_with(k));
+            let kept = ["space ", "kind ", "result ", "result -"]
+                .iter()
+                .any(|k| out.ends_with(k));
             if kept || (digits && !out.ends_with('#')) {
                 out.push(c);
             } else if !digits {
@@ -562,13 +757,35 @@ mod tests {
     /// layout does not feed reads the zero binding.
     #[test]
     fn vertex_inputs_follow_the_input_layout() {
-        let link = |semantic: &str, location| IoLink { semantic: semantic.into(), index: 0, location, component: 0, flags: 0 };
-        let element = |semantic: &str, format, offset| InputElement { semantic: semantic.into(), index: 0, format, slot: 0, offset, per_instance: false };
+        let link = |semantic: &str, location| IoLink {
+            semantic: semantic.into(),
+            index: 0,
+            location,
+            component: 0,
+            flags: 0,
+        };
+        let element = |semantic: &str, format, offset| InputElement {
+            semantic: semantic.into(),
+            index: 0,
+            format,
+            slot: 0,
+            offset,
+            per_instance: false,
+        };
         // POSITION R32G32B32_FLOAT at 0, COLOR R8G8B8A8_UNORM appended (12).
         let layout = [element("POSITION", 6, 0), element("COLOR", 28, u32::MAX)];
-        let (bindings, attributes) = vertex_input(&[link("position", 0), link("COLOR", 1), link("TEXCOORD", 2)], &layout);
-        assert_eq!(bindings.iter().map(|b| b.binding).collect::<Vec<_>>(), [0, ZERO_BINDING]);
-        let a: Vec<(u32, u32, u32)> = attributes.iter().map(|a| (a.location, a.binding, a.offset)).collect();
+        let (bindings, attributes) = vertex_input(
+            &[link("position", 0), link("COLOR", 1), link("TEXCOORD", 2)],
+            &layout,
+        );
+        assert_eq!(
+            bindings.iter().map(|b| b.binding).collect::<Vec<_>>(),
+            [0, ZERO_BINDING]
+        );
+        let a: Vec<(u32, u32, u32)> = attributes
+            .iter()
+            .map(|a| (a.location, a.binding, a.offset))
+            .collect();
         assert_eq!(a, [(0, 0, 0), (1, 0, 12), (2, ZERO_BINDING, 0)]);
         assert_eq!(attributes[1].format, ash::vk::Format::R8G8B8A8_UNORM);
     }
@@ -576,13 +793,19 @@ mod tests {
     #[test]
     fn reasons_are_tallied_without_their_numbers() {
         assert_eq!(short("register 12 in space 3"), "register # in space 3");
-        assert_eq!(short("(result -3): no binding for SRV t17 space 4 (kind 2)"), "(result -3): no binding for SRV t# space 4 (kind 2)");
+        assert_eq!(
+            short("(result -3): no binding for SRV t17 space 4 (kind 2)"),
+            "(result -3): no binding for SRV t# space 4 (kind 2)"
+        );
         let mut t = Tally::default();
         t.note(Ok(true));
         t.note(Ok(false));
         t.note(Err(short("no binding for t7")));
         t.note(Err(short("no binding for t9")));
-        assert_eq!((t.pipelines, t.compute, t.graphics_converted, t.failed), (4, 1, 1, 2));
+        assert_eq!(
+            (t.pipelines, t.compute, t.graphics_converted, t.failed),
+            (4, 1, 1, 2)
+        );
         assert_eq!(t.reasons.get("no binding for t#"), Some(&2));
     }
 }

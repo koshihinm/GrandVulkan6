@@ -26,10 +26,10 @@ use ash::vk;
 
 use crate::object::This;
 use crate::record::Cmd;
-use crate::vk_gpu::Gpu;
-use crate::vk_memory::{Allocator, Location, VkImage};
 use crate::vk_bind::{Bindings, Images};
+use crate::vk_gpu::Gpu;
 use crate::vk_import::TitleMemory;
+use crate::vk_memory::{Allocator, Location, VkImage};
 use crate::vk_resource::{self, Desc};
 use victory_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_VIEW_BIAS};
 
@@ -52,6 +52,9 @@ pub(crate) struct Image {
     writes: [u64; 3],
     /// The last draw that rendered to it, for the log.
     last_draw: String,
+    /// What the last draw's descriptor tables point at (the first slot of
+    /// each): view heap slot, the view there, and the texture's resource.
+    last_sources: Vec<(u32, String, Option<usize>)>,
     /// Found changed when last looked at: looked at again every submission
     /// (video frames, written by the CPU each frame) until it has stayed the
     /// same for [`COOL`] looks; the looks it has stayed the same.
@@ -97,6 +100,8 @@ struct Exec {
     last: Vec<String>,
     /// `VK_EXT_mesh_shader`'s commands, with the extension.
     mesh: Option<ash::ext::mesh_shader::Device>,
+    /// What ran and what was skipped since the last [`work_report`].
+    tally: Tally,
     /// Images draws rendered to since the last [`targets_report`], with the
     /// draws.
     drawn_since: HashMap<usize, u64>,
@@ -106,6 +111,61 @@ struct Exec {
     /// z 1), and the slots this submission used.
     indirect: Option<crate::vk_memory::VkBuffer>,
     indirect_used: u64,
+}
+
+/// Why a draw or dispatch did not run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Skip {
+    /// `VICTORY_VK_DRAW=0` / `VICTORY_VK_DISPATCH=0`.
+    Disabled,
+    /// No pipeline was set on the list.
+    NoPipelineSet,
+    /// The pipeline's shaders are still being converted (the worker).
+    NotMadeYet,
+    /// Its shaders did not translate or convert: why.
+    NotConverted(String),
+    /// In the quarantine (lost the device in an earlier run).
+    Quarantined,
+    /// A mesh pipeline drawn, or a vertex one mesh-dispatched.
+    StageMismatch,
+    /// Its tables need a view heap and none is bound.
+    NoViewHeap,
+    /// No title memory import or heap sets.
+    NoHeapSets,
+    /// No render target or depth target could be attached.
+    NoTargets,
+    /// Vulkan refused the pipeline for these target formats.
+    PipelineRefused,
+    /// The submission's descriptor pool is full.
+    PoolFull,
+    /// The indirect arguments (or count) are not in imported title memory.
+    IndirectArguments,
+    /// The index buffer is not in title memory, or misaligned.
+    IndexBuffer,
+    /// A vertex buffer is not in title memory (and null buffers are off).
+    VertexBuffer,
+    /// An indirect dispatch with a count in memory.
+    CountedDispatch,
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Skip::NotConverted(why) => write!(f, "not converted: {why}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+/// What ran and what was skipped, for the work report.
+#[derive(Default)]
+struct Tally {
+    run: std::collections::BTreeMap<&'static str, u64>,
+    skipped: std::collections::BTreeMap<String, u64>,
+    /// A few skipped draws and dispatches, each reason once.
+    samples: Vec<String>,
+    /// Draws run, by their targets' formats and sizes and depth target.
+    targets: HashMap<String, u64>,
 }
 
 /// The graphics state a list set, as draws use it.
@@ -129,14 +189,35 @@ struct DrawState {
 /// What a draw draws.
 #[derive(Clone, Copy, Debug)]
 enum Call {
-    Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
-    Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
-    Mesh { x: u32 },
+    Draw {
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    },
+    Indexed {
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    },
+    Mesh {
+        x: u32,
+    },
     /// Groups: the dword at this title address.
-    MeshIndirect { address: u64 },
+    MeshIndirect {
+        address: u64,
+    },
     /// `ExecuteIndirect`: records of a draw (`kind` 0), indexed draw (1) or
     /// mesh dispatch (10) in title memory, and the count's address.
-    Indirect { kind: u32, address: u64, stride: u32, max: u32, count: Option<u64> },
+    Indirect {
+        kind: u32,
+        address: u64,
+        stride: u32,
+        max: u32,
+        count: Option<u64>,
+    },
 }
 
 /// The render scope open in a command buffer: its targets.
@@ -209,13 +290,25 @@ impl Exec {
     fn new(gpu: &'static Gpu) -> Exec {
         let memory = TitleMemory::new(gpu);
         let allocator = Allocator::new(gpu);
-        let bindings = crate::vk_heap::layouts(gpu).and_then(|l| Bindings::new(gpu, l, &allocator).ok());
+        let bindings =
+            crate::vk_heap::layouts(gpu).and_then(|l| Bindings::new(gpu, l, &allocator).ok());
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 << 16 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 << 16 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 << 14 },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 1 << 16,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 1 << 16,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: 1 << 14,
+            },
         ];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1 << 15).pool_sizes(&sizes);
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1 << 15)
+            .pool_sizes(&sizes);
         // SAFETY: plain creation.
         let pool = unsafe { gpu.device.create_descriptor_pool(&info, None) }.unwrap_or_default();
         Exec {
@@ -233,11 +326,14 @@ impl Exec {
             pool,
             ran: Vec::new(),
             last: Vec::new(),
-            mesh: gpu.mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
+            mesh: gpu
+                .mesh_shaders
+                .then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
             indirect: None,
             indirect_used: 0,
             zeros: None,
             drawn_since: HashMap::new(),
+            tally: Tally::default(),
         }
     }
 
@@ -258,14 +354,20 @@ impl Exec {
         }
         let gpu = self.gpu;
         let submissions = self.stats.submissions;
-        let Some(image) = self.images.get_mut(&resource) else { return };
+        let Some(image) = self.images.get_mut(&resource) else {
+            return;
+        };
         let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL;
         if image.desc.flags & written != 0 || image.aspect != vk::ImageAspectFlags::COLOR {
             return;
         }
         image.looked = submissions;
-        let Some((data, desc)) = crate::resource::texture_memory(resource as This) else { return };
-        let Some(layout) = crate::resource::texture_layout(&desc) else { return };
+        let Some((data, desc)) = crate::resource::texture_memory(resource as This) else {
+            return;
+        };
+        let Some(layout) = crate::resource::texture_layout(&desc) else {
+            return;
+        };
         let plane = &layout.planes[0].layout;
         if plane.desc.element_bytes != texel_bytes(image.format) || plane.desc.samples != 1 {
             return;
@@ -321,7 +423,17 @@ impl Exec {
                 let size = row * u64::from(m.height) * u64::from(m.depth.max(1));
                 let at = linear.len();
                 linear.resize(at + size as usize, 0);
-                if plane.detile(&tiled, mip, slice, &mut linear[at..], row as usize, (row * u64::from(m.height)) as usize).is_err() {
+                if plane
+                    .detile(
+                        &tiled,
+                        mip,
+                        slice,
+                        &mut linear[at..],
+                        row as usize,
+                        (row * u64::from(m.height)) as usize,
+                    )
+                    .is_err()
+                {
                     return;
                 }
                 let texels = |whole: u32| (whole >> mip).max(1);
@@ -331,7 +443,11 @@ impl Exec {
                         .buffer_row_length(m.width * block)
                         .buffer_image_height(m.height * block)
                         .image_subresource(
-                            vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(mip).base_array_layer(slice).layer_count(1),
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(mip)
+                                .base_array_layer(slice)
+                                .layer_count(1),
                         )
                         .image_extent(vk::Extent3D {
                             width: texels(image.extent.width),
@@ -341,15 +457,29 @@ impl Exec {
                 );
             }
         }
-        let Ok(staging) = self.allocator.create_buffer(linear.len().max(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC, Location::Upload) else { return };
+        let Ok(staging) = self.allocator.create_buffer(
+            linear.len().max(4) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            Location::Upload,
+        ) else {
+            return;
+        };
         if staging.write(0, &linear).is_err() {
             return;
         }
-        let Ok(mut c) = gpu.create_command_context() else { return };
+        let Ok(mut c) = gpu.create_command_context() else {
+            return;
+        };
         Exec::prepare(&gpu.device, c.buffer, image);
         // SAFETY: recording; the image is in GENERAL, the regions inside it and the staging buffer.
         unsafe {
-            gpu.device.cmd_copy_buffer_to_image(c.buffer, staging.buffer, image.handle(), vk::ImageLayout::GENERAL, &regions);
+            gpu.device.cmd_copy_buffer_to_image(
+                c.buffer,
+                staging.buffer,
+                image.handle(),
+                vk::ImageLayout::GENERAL,
+                &regions,
+            );
             if c.end().is_err() {
                 return;
             }
@@ -364,7 +494,14 @@ impl Exec {
 
     /// Resolves subresource `src_sub` of the multisampled `src` into
     /// `dst_sub` of `dst` (colour images; depth is not resolved).
-    fn resolve(&mut self, buffer: vk::CommandBuffer, dst: usize, dst_sub: u32, src: usize, src_sub: u32) -> bool {
+    fn resolve(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        dst: usize,
+        dst_sub: u32,
+        src: usize,
+        src_sub: u32,
+    ) -> bool {
         let device = &self.gpu.device;
         for r in [src, dst] {
             match self.image(r as This) {
@@ -372,8 +509,14 @@ impl Exec {
                 None => return false,
             }
         }
-        let (Some(s), Some(d)) = (self.images.get(&src), self.images.get(&dst)) else { return false };
-        if s.aspect != vk::ImageAspectFlags::COLOR || d.aspect != vk::ImageAspectFlags::COLOR || s.desc.samples <= 1 || d.desc.samples > 1 {
+        let (Some(s), Some(d)) = (self.images.get(&src), self.images.get(&dst)) else {
+            return false;
+        };
+        if s.aspect != vk::ImageAspectFlags::COLOR
+            || d.aspect != vk::ImageAspectFlags::COLOR
+            || s.desc.samples <= 1
+            || d.desc.samples > 1
+        {
             return false;
         }
         let (d_mip, d_layer) = (dst_sub % d.mips, (dst_sub / d.mips) % d.layers);
@@ -383,10 +526,27 @@ impl Exec {
             height: s.extent.height.min((d.extent.height >> d_mip).max(1)),
             depth: 1,
         };
-        let layers = |mip, layer| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: layer, layer_count: 1 };
-        let region = vk::ImageResolve::default().src_subresource(layers(0, s_layer)).dst_subresource(layers(d_mip, d_layer)).extent(extent);
+        let layers = |mip, layer| vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: mip,
+            base_array_layer: layer,
+            layer_count: 1,
+        };
+        let region = vk::ImageResolve::default()
+            .src_subresource(layers(0, s_layer))
+            .dst_subresource(layers(d_mip, d_layer))
+            .extent(extent);
         // SAFETY: recording; both images are in GENERAL.
-        unsafe { device.cmd_resolve_image(buffer, s.handle(), vk::ImageLayout::GENERAL, d.handle(), vk::ImageLayout::GENERAL, &[region]) };
+        unsafe {
+            device.cmd_resolve_image(
+                buffer,
+                s.handle(),
+                vk::ImageLayout::GENERAL,
+                d.handle(),
+                vk::ImageLayout::GENERAL,
+                &[region],
+            )
+        };
         self.stats.copies += 1;
         true
     }
@@ -395,15 +555,25 @@ impl Exec {
     /// (both imported); `false` if either is not, or the ranges overlap in
     /// one import.
     fn copy_memory(&mut self, buffer: vk::CommandBuffer, dst: u64, src: u64, len: u64) -> bool {
-        let Some(memory) = self.memory.as_mut() else { return false };
+        let Some(memory) = self.memory.as_mut() else {
+            return false;
+        };
         if len == 0 {
             return false;
         }
-        let (Some((s, s_off, s_len)), Some((d, d_off, d_len))) = (memory.buffer(src, len), memory.buffer(dst, len)) else { return false };
+        let (Some((s, s_off, s_len)), Some((d, d_off, d_len))) =
+            (memory.buffer(src, len), memory.buffer(dst, len))
+        else {
+            return false;
+        };
         if s_len < len || d_len < len || (s == d && s_off < d_off + len && d_off < s_off + len) {
             return false;
         }
-        let region = vk::BufferCopy { src_offset: s_off, dst_offset: d_off, size: len };
+        let region = vk::BufferCopy {
+            src_offset: s_off,
+            dst_offset: d_off,
+            size: len,
+        };
         // SAFETY: recording; both ranges lie in live imports.
         unsafe { self.gpu.device.cmd_copy_buffer(buffer, s, d, &[region]) };
         self.stats.copies += 1;
@@ -427,11 +597,19 @@ impl Exec {
         area: Option<[u32; 6]>,
     ) -> bool {
         let [format, width, height, depth, pitch] = footprint;
-        let Some((bytes, block)) = crate::resource::element(format) else { return false };
+        let Some((bytes, block)) = crate::resource::element(format) else {
+            return false;
+        };
         let block = block.max(1) as u32;
-        let Some(image) = self.image(texture as This) else { return false };
+        let Some(image) = self.image(texture as This) else {
+            return false;
+        };
         // One aspect: the depth of a depth-stencil image.
-        let aspect = if image.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { image.aspect };
+        let aspect = if image.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            image.aspect
+        };
         if u64::from(texel_bytes(image.format)) != bytes && aspect == vk::ImageAspectFlags::COLOR {
             return false;
         }
@@ -446,10 +624,30 @@ impl Exec {
         // Where in the footprint, and the box: the footprint's (into the
         // texture) or the texture's (out of it).
         let (corner, mut extent, image_at) = match (to_texture, area) {
-            (true, Some([l, t, f, r, b, k])) => ([l, t, f], [r.saturating_sub(l), b.saturating_sub(t), k.saturating_sub(f)], at),
+            (true, Some([l, t, f, r, b, k])) => (
+                [l, t, f],
+                [
+                    r.saturating_sub(l),
+                    b.saturating_sub(t),
+                    k.saturating_sub(f),
+                ],
+                at,
+            ),
             (true, None) => ([0; 3], [width, height, depth.max(1)], at),
-            (false, Some([l, t, f, r, b, k])) => (at, [r.saturating_sub(l), b.saturating_sub(t), k.saturating_sub(f)], [l, t, f]),
-            (false, None) => (at, [mip_size.width, mip_size.height, mip_size.depth], [0; 3]),
+            (false, Some([l, t, f, r, b, k])) => (
+                at,
+                [
+                    r.saturating_sub(l),
+                    b.saturating_sub(t),
+                    k.saturating_sub(f),
+                ],
+                [l, t, f],
+            ),
+            (false, None) => (
+                at,
+                [mip_size.width, mip_size.height, mip_size.depth],
+                [0; 3],
+            ),
         };
         extent[0] = extent[0].min(mip_size.width.saturating_sub(image_at[0]));
         extent[1] = extent[1].min(mip_size.height.saturating_sub(image_at[1]));
@@ -460,10 +658,15 @@ impl Exec {
         let start = u64::from(corner[2]) * u64::from(pitch) * u64::from(rows)
             + u64::from(corner[1] / block) * u64::from(pitch)
             + u64::from(corner[0] / block) * bytes;
-        let Some(memory) = self.memory.as_mut() else { return false };
-        let Some((b, offset, available)) = memory.buffer(address, size) else { return false };
+        let Some(memory) = self.memory.as_mut() else {
+            return false;
+        };
+        let Some((b, offset, available)) = memory.buffer(address, size) else {
+            return false;
+        };
         let offset = offset + start;
-        if available < size || offset % bytes.max(4) != 0 || !u64::from(pitch).is_multiple_of(bytes) {
+        if available < size || offset % bytes.max(4) != 0 || !u64::from(pitch).is_multiple_of(bytes)
+        {
             return false;
         }
         let image = self.images.get_mut(&texture).expect("made above");
@@ -472,15 +675,41 @@ impl Exec {
             .buffer_offset(offset)
             .buffer_row_length((u64::from(pitch) / bytes) as u32 * block)
             .buffer_image_height(rows * block)
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(mip).base_array_layer(layer).layer_count(1))
-            .image_offset(vk::Offset3D { x: image_at[0] as i32, y: image_at[1] as i32, z: image_at[2] as i32 })
-            .image_extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(mip)
+                    .base_array_layer(layer)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: image_at[0] as i32,
+                y: image_at[1] as i32,
+                z: image_at[2] as i32,
+            })
+            .image_extent(vk::Extent3D {
+                width: extent[0],
+                height: extent[1],
+                depth: extent[2],
+            });
         // SAFETY: recording; the image is in GENERAL, the region inside it and the import.
         unsafe {
             if to_texture {
-                self.gpu.device.cmd_copy_buffer_to_image(buffer, b, image.handle(), vk::ImageLayout::GENERAL, &[region]);
+                self.gpu.device.cmd_copy_buffer_to_image(
+                    buffer,
+                    b,
+                    image.handle(),
+                    vk::ImageLayout::GENERAL,
+                    &[region],
+                );
             } else {
-                self.gpu.device.cmd_copy_image_to_buffer(buffer, image.handle(), vk::ImageLayout::GENERAL, b, &[region]);
+                self.gpu.device.cmd_copy_image_to_buffer(
+                    buffer,
+                    image.handle(),
+                    vk::ImageLayout::GENERAL,
+                    b,
+                    &[region],
+                );
             }
         }
         self.stats.copies += 1;
@@ -492,12 +721,20 @@ impl Exec {
     /// that makes it the indirect command's are recorded (outside a render
     /// scope); `None` if the address is not imported or the slots of this
     /// submission are used up.
-    fn indirect_slot(&mut self, buffer: vk::CommandBuffer, address: u64) -> Option<(vk::Buffer, u64)> {
+    fn indirect_slot(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        address: u64,
+    ) -> Option<(vk::Buffer, u64)> {
         const SLOTS: u64 = 4096;
         if self.indirect.is_none() {
             self.indirect = self
                 .allocator
-                .create_buffer(SLOTS * 16, vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Location::DeviceLocal)
+                .create_buffer(
+                    SLOTS * 16,
+                    vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    Location::DeviceLocal,
+                )
                 .ok();
         }
         let scratch = self.indirect.as_ref()?.buffer;
@@ -516,15 +753,32 @@ impl Exec {
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
-            device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&earlier));
-            device.cmd_copy_buffer(buffer, src, scratch, &[vk::BufferCopy { src_offset, dst_offset: at, size: 4 }]);
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            device.cmd_pipeline_barrier2(
+                buffer,
+                &vk::DependencyInfo::default().memory_barriers(&earlier),
+            );
+            device.cmd_copy_buffer(
+                buffer,
+                src,
+                scratch,
+                &[vk::BufferCopy {
+                    src_offset,
+                    dst_offset: at,
+                    size: 4,
+                }],
+            );
             let after = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
                 .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
-            device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&after));
+            device.cmd_pipeline_barrier2(
+                buffer,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            );
         }
         Some((scratch, at))
     }
@@ -533,6 +787,92 @@ impl Exec {
     fn wrote(&mut self, resource: usize) {
         if let Some(i) = self.images.get_mut(&resource) {
             i.writes[2] += 1;
+        }
+    }
+
+    /// Counts a draw's outcome for the work report ([`work_report`]): run,
+    /// by kind, or skipped, by reason, with a few skipped draws described;
+    /// `true` if it ran.
+    fn note_draw(
+        &mut self,
+        call: Call,
+        pipeline: usize,
+        st: &DrawState,
+        result: Result<(), Skip>,
+    ) -> bool {
+        let kind = match call {
+            Call::Draw { .. } => "draw",
+            Call::Indexed { .. } => "indexed draw",
+            Call::Mesh { .. } => "mesh dispatch",
+            Call::MeshIndirect { .. } => "mesh dispatch, count in memory",
+            Call::Indirect { kind: 0, .. } => "indirect draw",
+            Call::Indirect { kind: 1, .. } => "indirect indexed draw",
+            Call::Indirect { .. } => "indirect mesh dispatch",
+        };
+        // The targets' formats and sizes, and the depth target's.
+        let image = |h: u64| {
+            crate::descriptor::target_view(h)
+                .and_then(|t| self.images.get(&(t.resource as usize)))
+                .map(|i| format!("{:?} {}x{}", i.format, i.extent.width, i.extent.height))
+        };
+        let targets: Vec<String> = st
+            .rtvs
+            .iter()
+            .map(|&h| image(h).unwrap_or_else(|| "none".into()))
+            .collect();
+        let depth = (st.dsv != 0).then(|| image(st.dsv).unwrap_or_else(|| "no image".into()));
+        let t = &mut self.tally;
+        match result {
+            Ok(()) => {
+                *t.run.entry(kind).or_default() += 1;
+                *t.targets
+                    .entry(format!("{targets:?} depth {depth:?}"))
+                    .or_default() += 1;
+                true
+            }
+            Err(why) => {
+                let reason = why.to_string();
+                *t.skipped.entry(format!("{kind}: {reason}")).or_default() += 1;
+                if t.samples.len() < 6 && !t.samples.iter().any(|s| s.contains(&reason)) {
+                    let stages = crate::vk_title::graphics(pipeline)
+                        .map(|g| {
+                            format!(
+                                "{} {:?}",
+                                g.hash,
+                                g.stages.iter().map(|s| s.host.stage).collect::<Vec<_>>()
+                            )
+                        })
+                        .unwrap_or_else(|| format!("pipeline {pipeline:#x}"));
+                    t.samples.push(format!("{kind} skipped ({reason}): {stages}, targets {targets:?}, depth {depth:?}, viewports {:?}", st.viewports));
+                }
+                false
+            }
+        }
+    }
+
+    /// As [`Exec::note_draw`], for a dispatch.
+    fn note_dispatch(
+        &mut self,
+        kind: &'static str,
+        pipeline: usize,
+        result: Result<(), Skip>,
+    ) -> bool {
+        let t = &mut self.tally;
+        match result {
+            Ok(()) => {
+                *t.run.entry(kind).or_default() += 1;
+                true
+            }
+            Err(why) => {
+                let reason = why.to_string();
+                *t.skipped.entry(format!("{kind}: {reason}")).or_default() += 1;
+                if t.samples.len() < 6 && !t.samples.iter().any(|s| s.contains(&reason)) {
+                    let hash = crate::vk_title::compute(pipeline)
+                        .map_or_else(|| format!("pipeline {pipeline:#x}"), |c| c.hash.clone());
+                    t.samples.push(format!("{kind} skipped ({reason}): {hash}"));
+                }
+                false
+            }
         }
     }
 
@@ -547,27 +887,52 @@ impl Exec {
     /// The view a draw renders to through the target view `tv`: the view,
     /// its format, and the mip's width and height; `None` if the resource
     /// cannot be one (no image, not made for it, a 3D image).
-    fn attachment(&mut self, buffer: vk::CommandBuffer, tv: crate::descriptor::TargetView, samples: u32) -> Option<(vk::ImageView, vk::Format, u32, u32)> {
+    fn attachment(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        tv: crate::descriptor::TargetView,
+        samples: u32,
+    ) -> Option<(vk::ImageView, vk::Format, u32, u32)> {
         let gpu = self.gpu;
         let image = self.image(tv.resource)?;
-        let wanted = if tv.depth { vk_resource::FLAG_DEPTH_STENCIL } else { vk_resource::FLAG_RENDER_TARGET };
+        let wanted = if tv.depth {
+            vk_resource::FLAG_DEPTH_STENCIL
+        } else {
+            vk_resource::FLAG_RENDER_TARGET
+        };
         if image.desc.samples.max(1) != samples {
             return None;
         }
-        if image.desc.flags & wanted == 0 || image.extent.depth > 1 || tv.depth == (image.aspect == vk::ImageAspectFlags::COLOR) {
+        if image.desc.flags & wanted == 0
+            || image.extent.depth > 1
+            || tv.depth == (image.aspect == vk::ImageAspectFlags::COLOR)
+        {
             return None;
         }
         Self::prepare(&gpu.device, buffer, image);
         image.writes[1] += 1;
         let format = match vk_resource::format(tv.format) {
-            Some(f) if !tv.depth && tv.format != 0 && texel_bytes(f) == texel_bytes(image.format) => f,
+            Some(f)
+                if !tv.depth && tv.format != 0 && texel_bytes(f) == texel_bytes(image.format) =>
+            {
+                f
+            }
             _ => image.format,
         };
         let mip = tv.mip.min(image.mips - 1);
         let layer = tv.layer.min(image.layers - 1);
         let (handle, aspect) = (image.handle(), image.aspect);
-        let (width, height) = ((image.extent.width >> mip).max(1), (image.extent.height >> mip).max(1));
-        let key = (ash::vk::Handle::as_raw(handle) as usize | 1 << 62, format, mip, layer, None);
+        let (width, height) = (
+            (image.extent.width >> mip).max(1),
+            (image.extent.height >> mip).max(1),
+        );
+        let key = (
+            ash::vk::Handle::as_raw(handle) as usize | 1 << 62,
+            format,
+            mip,
+            layer,
+            None,
+        );
         if let Some(&v) = self.views.get(&key) {
             return Some((v, format, width, height));
         }
@@ -575,7 +940,14 @@ impl Exec {
             .image(handle)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
-            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(1));
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(mip)
+                    .level_count(1)
+                    .base_array_layer(layer)
+                    .layer_count(1),
+            );
         // SAFETY: plain creation over our image.
         let view = unsafe { gpu.device.create_image_view(&info, None) }.ok()?;
         self.views.insert(key, view);
@@ -596,19 +968,43 @@ impl Exec {
         st: &DrawState,
         open: &mut Option<Open>,
         call: Call,
-    ) -> bool {
+    ) -> Result<(), Skip> {
         use victory_shader::RootType;
         static OFF: OnceLock<bool> = OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_DRAW").is_some_and(|v| v == "0")) {
-            return false;
+            return Err(Skip::Disabled);
         }
-        let Some(g) = crate::vk_title::graphics(pipeline) else { return false };
-        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. } | Call::MeshIndirect { .. } | Call::Indirect { kind: 10, .. }) {
-            return false;
+        let Some(g) = crate::vk_title::graphics(pipeline) else {
+            return Err(match crate::vk_title::failed(pipeline) {
+                Some(why) => Skip::NotConverted(why),
+                None if pipeline == 0 => Skip::NoPipelineSet,
+                None => Skip::NotMadeYet,
+            });
+        };
+        if skipped(&g.hash) {
+            return Err(Skip::Quarantined);
         }
-        let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
-        if view_heap.is_none() && g.stages.iter().any(|s| s.host.user_data.iter().any(|u| matches!(u.root, RootType::Table))) {
-            return false;
+        if g.mesh
+            != matches!(
+                call,
+                Call::Mesh { .. } | Call::MeshIndirect { .. } | Call::Indirect { kind: 10, .. }
+            )
+        {
+            return Err(Skip::StageMismatch);
+        }
+        let view_heap = heaps
+            .iter()
+            .filter_map(|&h| crate::descriptor::visible_heap(h))
+            .find(|h| !h.samplers);
+        if view_heap.is_none()
+            && g.stages.iter().any(|s| {
+                s.host
+                    .user_data
+                    .iter()
+                    .any(|u| matches!(u.root, RootType::Table))
+            })
+        {
+            return Err(Skip::NoViewHeap);
         }
         let gpu = self.gpu;
         let key = (st.rtvs.clone(), st.dsv);
@@ -617,7 +1013,9 @@ impl Exec {
         let mut indirect = None;
         if let Call::MeshIndirect { address } = call {
             self.end_rendering(buffer, open);
-            let Some(at) = self.indirect_slot(buffer, address) else { return false };
+            let Some(at) = self.indirect_slot(buffer, address) else {
+                return Err(Skip::IndirectArguments);
+            };
             indirect = Some(at);
         }
         if open.as_ref() != Some(&key) {
@@ -630,7 +1028,10 @@ impl Exec {
         let mut color_views = Vec::new();
         let (mut width, mut height) = (u32::MAX, u32::MAX);
         for &h in &st.rtvs {
-            match crate::descriptor::target_view(h).filter(|t| !t.depth).and_then(|t| self.attachment(buffer, t, samples)) {
+            match crate::descriptor::target_view(h)
+                .filter(|t| !t.depth)
+                .and_then(|t| self.attachment(buffer, t, samples))
+            {
                 Some((view, format, w, hh)) => {
                     colors.push(format);
                     color_views.push(view);
@@ -642,17 +1043,24 @@ impl Exec {
                 }
             }
         }
-        let depth = crate::descriptor::target_view(st.dsv).filter(|t| t.depth).and_then(|t| self.attachment(buffer, t, samples));
+        let depth = crate::descriptor::target_view(st.dsv)
+            .filter(|t| t.depth)
+            .and_then(|t| self.attachment(buffer, t, samples));
         if let Some((_, _, w, hh)) = depth {
             (width, height) = (width.min(w), height.min(hh));
         }
         if width == u32::MAX {
-            return false;
+            return Err(Skip::NoTargets);
         }
         let depth_format = depth.map_or(vk::Format::UNDEFINED, |d| d.1);
-        let Some(vk_pipeline) = g.pipeline(gpu, &colors, depth_format) else { return false };
+        let Some(vk_pipeline) = g.pipeline(gpu, &colors, depth_format) else {
+            return Err(Skip::PipelineRefused);
+        };
         let device = &gpu.device;
-        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        };
         if open.is_none() {
             let attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color_views
                 .iter()
@@ -671,8 +1079,12 @@ impl Exec {
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE)
             });
-            let stencil = vk_resource::aspects(depth_format).contains(vk::ImageAspectFlags::STENCIL);
-            let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments);
+            let stencil =
+                vk_resource::aspects(depth_format).contains(vk::ImageAspectFlags::STENCIL);
+            let mut info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&attachments);
             if let Some(d) = depth_attachment.as_ref() {
                 info = info.depth_attachment(d);
                 if stencil {
@@ -683,26 +1095,51 @@ impl Exec {
             unsafe { device.cmd_begin_rendering(buffer, &info) };
             *open = Some(key);
         }
-        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
+        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take())
+        else {
+            return Err(Skip::NoHeapSets);
+        };
         bindings.update(heaps, &mut memory, self);
-        let hosts: Vec<&victory_shader::emit::HostShader> = g.stages.iter().map(|s| &*s.host).collect();
+        let hosts: Vec<&victory_shader::emit::HostShader> =
+            g.stages.iter().map(|s| &*s.host).collect();
         refresh_tables(&mut bindings, &mut memory, self, &hosts, roots, heaps);
         // Each stage's user data at its place in the push constants.
         let mut push = vec![0u32; g.user_data_dwords as usize];
         let mut biased = Vec::new();
         for stage in &g.stages {
-            let words = user_words(&stage.host, roots, heaps, view_heap.as_ref(), bindings.views());
+            let words = user_words(
+                &stage.host,
+                roots,
+                heaps,
+                view_heap.as_ref(),
+                bindings.views(),
+            );
             let at = stage.push_offset as usize;
             push[at..at + words.len()].copy_from_slice(&words);
             biased.extend(biased_slots(&stage.host));
         }
         let mut sets = Vec::new();
-        let set0_layout = g.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
+        let set0_layout = g
+            .layout
+            .set_layouts
+            .first()
+            .copied()
+            .or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
         if let Some(layout) = set0_layout {
-            let Some(set) = root_set(gpu, self.pool, layout, &g.plan, &g.root_input(), &biased, roots, &mut memory, &bindings) else {
+            let Some(set) = root_set(
+                gpu,
+                self.pool,
+                layout,
+                &g.plan,
+                &g.root_input(),
+                &biased,
+                roots,
+                &mut memory,
+                &bindings,
+            ) else {
                 self.memory = Some(memory);
                 self.bindings = Some(bindings);
-                return false;
+                return Err(Skip::PoolFull);
             };
             sets.push(set);
         }
@@ -710,56 +1147,113 @@ impl Exec {
         if let Some(statics) = &g.statics {
             let layouts = [statics.layout];
             // SAFETY: as above; immutable samplers need no writes.
-            if let Ok(set) = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) } {
+            if let Ok(set) = unsafe {
+                device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.pool)
+                        .set_layouts(&layouts),
+                )
+            } {
                 sets.push(set[0]);
             }
         }
         // D3D's viewports, flipped: Vulkan's framebuffer y goes down from
         // NDC -1, D3D's from +1.
         let viewports: Vec<vk::Viewport> = if st.viewports.is_empty() {
-            vec![vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]
+            vec![vk::Viewport {
+                x: 0.0,
+                y: height as f32,
+                width: width as f32,
+                height: -(height as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }]
         } else {
             st.viewports
                 .iter()
-                .map(|v| vk::Viewport { x: v[0], y: v[1] + v[3], width: v[2], height: -v[3], min_depth: v[4], max_depth: v[5] })
+                .map(|v| vk::Viewport {
+                    x: v[0],
+                    y: v[1] + v[3],
+                    width: v[2],
+                    height: -v[3],
+                    min_depth: v[4],
+                    max_depth: v[5],
+                })
                 .collect()
         };
         let scissors: Vec<vk::Rect2D> = (0..viewports.len())
             .map(|i| match st.scissors.get(i) {
                 Some(r) => vk::Rect2D {
-                    offset: vk::Offset2D { x: r[0].max(0), y: r[1].max(0) },
-                    extent: vk::Extent2D { width: (r[2] - r[0].max(0)).max(0) as u32, height: (r[3] - r[1].max(0)).max(0) as u32 },
+                    offset: vk::Offset2D {
+                        x: r[0].max(0),
+                        y: r[1].max(0),
+                    },
+                    extent: vk::Extent2D {
+                        width: (r[2] - r[0].max(0)).max(0) as u32,
+                        height: (r[3] - r[1].max(0)).max(0) as u32,
+                    },
                 },
                 None => area,
             })
             .collect();
         // Indirect: the records' title memory (as many as fit) and the count's.
         let mut records = None;
-        if let Call::Indirect { address, stride, max, count, .. } = call {
-            let found = memory.buffer(address, u64::from(stride) * u64::from(max)).filter(|(_, offset, _)| offset.is_multiple_of(4));
-            let counted = count.map(|c| memory.buffer(c, 4).filter(|(_, offset, _)| offset.is_multiple_of(4)));
+        if let Call::Indirect {
+            address,
+            stride,
+            max,
+            count,
+            ..
+        } = call
+        {
+            let found = memory
+                .buffer(address, u64::from(stride) * u64::from(max))
+                .filter(|(_, offset, _)| offset.is_multiple_of(4));
+            let counted = count.map(|c| {
+                memory
+                    .buffer(c, 4)
+                    .filter(|(_, offset, _)| offset.is_multiple_of(4))
+            });
             match (found, counted) {
-                (Some((b, offset, available)), None) => records = Some((b, offset, (available / u64::from(stride.max(1))).min(u64::from(max)) as u32, stride, None)),
+                (Some((b, offset, available)), None) => {
+                    records = Some((
+                        b,
+                        offset,
+                        (available / u64::from(stride.max(1))).min(u64::from(max)) as u32,
+                        stride,
+                        None,
+                    ))
+                }
                 (Some((b, offset, available)), Some(Some((cb, coffset, _)))) => {
-                    records = Some((b, offset, (available / u64::from(stride.max(1))).min(u64::from(max)) as u32, stride, Some((cb, coffset))));
+                    records = Some((
+                        b,
+                        offset,
+                        (available / u64::from(stride.max(1))).min(u64::from(max)) as u32,
+                        stride,
+                        Some((cb, coffset)),
+                    ));
                 }
                 _ => {
                     self.memory = Some(memory);
                     self.bindings = Some(bindings);
-                    return false;
+                    return Err(Skip::IndirectArguments);
                 }
             }
         }
         let mut index = None;
         if matches!(call, Call::Indexed { .. } | Call::Indirect { kind: 1, .. }) {
             let (address, size, format) = st.index;
-            let (kind, bytes) = if format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
+            let (kind, bytes) = if format == 57 {
+                (vk::IndexType::UINT16, 2)
+            } else {
+                (vk::IndexType::UINT32, 4)
+            };
             match memory.buffer(address, u64::from(size)) {
                 Some((b, offset, _)) if offset % bytes == 0 => index = Some((b, offset, kind)),
                 _ => {
                     self.memory = Some(memory);
                     self.bindings = Some(bindings);
-                    return false;
+                    return Err(Skip::IndexBuffer);
                 }
             }
         }
@@ -771,7 +1265,11 @@ impl Exec {
                     if self.zeros.is_none() {
                         self.zeros = self
                             .allocator
-                            .create_buffer(64, vk::BufferUsageFlags::VERTEX_BUFFER, Location::Upload)
+                            .create_buffer(
+                                64,
+                                vk::BufferUsageFlags::VERTEX_BUFFER,
+                                Location::Upload,
+                            )
                             .ok()
                             .filter(|z| z.write(0, &[0; 64]).is_ok());
                     }
@@ -780,16 +1278,32 @@ impl Exec {
                     }
                     continue;
                 }
-                let found = st.vertex_buffers.get(&b.binding).and_then(|&(address, size, stride)| {
-                    memory.buffer(address, u64::from(size)).map(|(buf, offset, available)| (buf, offset, u64::from(size).min(available), u64::from(stride)))
-                });
+                let found =
+                    st.vertex_buffers
+                        .get(&b.binding)
+                        .and_then(|&(address, size, stride)| {
+                            memory.buffer(address, u64::from(size)).map(
+                                |(buf, offset, available)| {
+                                    (
+                                        buf,
+                                        offset,
+                                        u64::from(size).min(available),
+                                        u64::from(stride),
+                                    )
+                                },
+                            )
+                        });
                 match found {
-                    Some((buf, offset, size, stride)) if size > 0 => vertex.push((b.binding, buf, offset, size, stride)),
-                    _ if gpu.null_descriptors => vertex.push((b.binding, vk::Buffer::null(), 0, vk::WHOLE_SIZE, 0)),
+                    Some((buf, offset, size, stride)) if size > 0 => {
+                        vertex.push((b.binding, buf, offset, size, stride))
+                    }
+                    _ if gpu.null_descriptors => {
+                        vertex.push((b.binding, vk::Buffer::null(), 0, vk::WHOLE_SIZE, 0))
+                    }
                     _ => {
                         self.memory = Some(memory);
                         self.bindings = Some(bindings);
-                        return false;
+                        return Err(Skip::VertexBuffer);
                     }
                 }
             }
@@ -798,19 +1312,43 @@ impl Exec {
         unsafe {
             device.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::GRAPHICS, vk_pipeline);
             for &(binding, buf, offset, size, stride) in &vertex {
-                device.cmd_bind_vertex_buffers2(buffer, binding, &[buf], &[offset], Some(&[size]), Some(&[stride]));
+                device.cmd_bind_vertex_buffers2(
+                    buffer,
+                    binding,
+                    &[buf],
+                    &[offset],
+                    Some(&[size]),
+                    Some(&[stride]),
+                );
             }
-            device.cmd_bind_descriptor_sets(buffer, vk::PipelineBindPoint::GRAPHICS, g.layout.pipeline_layout, 0, &sets, &[]);
+            device.cmd_bind_descriptor_sets(
+                buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                g.layout.pipeline_layout,
+                0,
+                &sets,
+                &[],
+            );
             if let Some(range) = g.layout.push {
                 let words = push.len().min((range.size / 4) as usize);
                 if words > 0 {
                     let bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), words * 4);
-                    device.cmd_push_constants(buffer, g.layout.pipeline_layout, range.stage_flags, 0, bytes);
+                    device.cmd_push_constants(
+                        buffer,
+                        g.layout.pipeline_layout,
+                        range.stage_flags,
+                        0,
+                        bytes,
+                    );
                 }
             }
             device.cmd_set_viewport_with_count(buffer, &viewports);
             device.cmd_set_scissor_with_count(buffer, &scissors);
-            device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, st.stencil & 0xFF);
+            device.cmd_set_stencil_reference(
+                buffer,
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                st.stencil & 0xFF,
+            );
             device.cmd_set_blend_constants(buffer, &st.blend.unwrap_or([1.0; 4]));
             // Only a pipeline with the depth bounds test has them dynamic.
             if depth.is_some() && g.state.depth[13] != 0 {
@@ -821,11 +1359,29 @@ impl Exec {
                 device.cmd_set_primitive_topology(buffer, topology(st.topology));
             }
             match call {
-                Call::Draw { vertices, instances, first, first_instance } => device.cmd_draw(buffer, vertices, instances, first, first_instance),
-                Call::Indexed { indices, instances, first, base, first_instance } => {
+                Call::Draw {
+                    vertices,
+                    instances,
+                    first,
+                    first_instance,
+                } => device.cmd_draw(buffer, vertices, instances, first, first_instance),
+                Call::Indexed {
+                    indices,
+                    instances,
+                    first,
+                    base,
+                    first_instance,
+                } => {
                     if let Some((b, offset, kind)) = index {
                         device.cmd_bind_index_buffer(buffer, b, offset, kind);
-                        device.cmd_draw_indexed(buffer, indices, instances, first, base, first_instance);
+                        device.cmd_draw_indexed(
+                            buffer,
+                            indices,
+                            instances,
+                            first,
+                            base,
+                            first_instance,
+                        );
                     }
                 }
                 Call::Mesh { x } => {
@@ -842,27 +1398,35 @@ impl Exec {
                     if let Some((b, offset, max, stride, count)) = records {
                         match (kind, count) {
                             (0, None) => device.cmd_draw_indirect(buffer, b, offset, max, stride),
-                            (0, Some((cb, co))) => device.cmd_draw_indirect_count(buffer, b, offset, cb, co, max, stride),
+                            (0, Some((cb, co))) => device
+                                .cmd_draw_indirect_count(buffer, b, offset, cb, co, max, stride),
                             (1, None) => {
                                 if let Some((ib, io, kind)) = index {
                                     device.cmd_bind_index_buffer(buffer, ib, io, kind);
-                                    device.cmd_draw_indexed_indirect(buffer, b, offset, max, stride);
+                                    device
+                                        .cmd_draw_indexed_indirect(buffer, b, offset, max, stride);
                                 }
                             }
                             (1, Some((cb, co))) => {
                                 if let Some((ib, io, kind)) = index {
                                     device.cmd_bind_index_buffer(buffer, ib, io, kind);
-                                    device.cmd_draw_indexed_indirect_count(buffer, b, offset, cb, co, max, stride);
+                                    device.cmd_draw_indexed_indirect_count(
+                                        buffer, b, offset, cb, co, max, stride,
+                                    );
                                 }
                             }
                             (_, None) => {
                                 if let Some(mesh) = &self.mesh {
-                                    mesh.cmd_draw_mesh_tasks_indirect(buffer, b, offset, max, stride);
+                                    mesh.cmd_draw_mesh_tasks_indirect(
+                                        buffer, b, offset, max, stride,
+                                    );
                                 }
                             }
                             (_, Some((cb, co))) => {
                                 if let Some(mesh) = &self.mesh {
-                                    mesh.cmd_draw_mesh_tasks_indirect_count(buffer, b, offset, cb, co, max, stride);
+                                    mesh.cmd_draw_mesh_tasks_indirect_count(
+                                        buffer, b, offset, cb, co, max, stride,
+                                    );
                                 }
                             }
                         }
@@ -882,8 +1446,13 @@ impl Exec {
             .iter()
             .map(|b| match st.vertex_buffers.get(&b.binding) {
                 Some(&(address, size, stride)) => {
-                    let found = vertex.iter().any(|v| v.0 == b.binding && v.1 != vk::Buffer::null());
-                    format!("slot {} at {address:#x} ({size} bytes, stride {stride}) imported {found}", b.binding)
+                    let found = vertex
+                        .iter()
+                        .any(|v| v.0 == b.binding && v.1 != vk::Buffer::null());
+                    format!(
+                        "slot {} at {address:#x} ({size} bytes, stride {stride}) imported {found}",
+                        b.binding
+                    )
                 }
                 None => format!("slot {} unset", b.binding),
             })
@@ -899,7 +1468,7 @@ impl Exec {
         // Where each stage's user data dwords come from (dword: root
         // parameter, kind, dword in it), and what the list set for each
         // root parameter (constants, table, address).
-        let sources: Vec<String> = g
+        let user_sources: Vec<String> = g
             .stages
             .iter()
             .map(|stage| {
@@ -907,7 +1476,15 @@ impl Exec {
                     .host
                     .user_data
                     .iter()
-                    .map(|u| format!("{}<-p{}:{:?}[{}]", stage.push_offset + u.index, u.slot, u.root, u.dword))
+                    .map(|u| {
+                        format!(
+                            "{}<-p{}:{:?}[{}]",
+                            stage.push_offset + u.index,
+                            u.slot,
+                            u.root,
+                            u.dword
+                        )
+                    })
                     .collect();
                 uses.sort();
                 format!("{:?}: {}", stage.host.stage, uses.join(" "))
@@ -915,11 +1492,64 @@ impl Exec {
             .collect();
         let mut set: Vec<String> = roots
             .iter()
-            .map(|(slot, r)| format!("p{slot}: constants {:x?} table {:#x} address {:#x}", &r.constants[..r.constants.len().min(8)], r.table, r.address))
+            .map(|(slot, r)| {
+                format!(
+                    "p{slot}: constants {:x?} table {:#x} address {:#x}",
+                    &r.constants[..r.constants.len().min(8)],
+                    r.table,
+                    r.address
+                )
+            })
             .collect();
         set.sort();
+        // The first slot each view table of the draw points at, and what lies there.
+        let mut sources: Vec<(u32, String, Option<usize>)> = Vec::new();
+        if let Some(heap) = view_heap.as_ref() {
+            for u in g.stages.iter().flat_map(|s| s.host.user_data.iter()) {
+                if !matches!(u.root, victory_shader::RootType::Table) {
+                    continue;
+                }
+                let Some(table) = roots.get(&u32::from(u.slot)).map(|r| r.table) else {
+                    continue;
+                };
+                if !(heap.start..heap.start + u64::from(heap.count) * 32).contains(&table) {
+                    continue;
+                }
+                let slot = ((table - heap.start) / 32) as u32;
+                if sources.iter().any(|s| s.0 == slot) {
+                    continue;
+                }
+                let view = crate::descriptor::view(table);
+                let resource = match view {
+                    Some(
+                        crate::descriptor::View::Shader(r, _)
+                        | crate::descriptor::View::Unordered(r, _, _),
+                    ) => Some(r),
+                    _ => None,
+                };
+                let summary = match &view {
+                    None => "nothing".to_owned(),
+                    Some(crate::descriptor::View::Shader(r, d)) => format!(
+                        "shader view of {r:#x} (format {:?}, dimension {:?})",
+                        d.map(|d| d[0]),
+                        d.map(|d| d[1])
+                    ),
+                    Some(crate::descriptor::View::Unordered(r, _, d)) => {
+                        format!("unordered view of {r:#x} (format {:?})", d.map(|d| d[0]))
+                    }
+                    Some(crate::descriptor::View::Constant(a, n)) => {
+                        format!("constants at {a:#x} ({n} bytes)")
+                    }
+                    Some(crate::descriptor::View::Placed(u, r, _)) => {
+                        format!("placed view (unordered {u}, resource dimension {})", r[0])
+                    }
+                    Some(other) => format!("{:?}", std::mem::discriminant(other)),
+                };
+                sources.push((slot, summary, resource));
+            }
+        }
         let said = format!(
-            "{} {call:?} viewports {:?} scissors {:?} area {width}x{height}; vertex buffers {buffers:?} first bytes {first_bytes:?}; root views missing {missing:x?}; user data {:x?}; sources {sources:?}; roots set {set:?}",
+            "{} {call:?} viewports {:?} scissors {:?} area {width}x{height}; vertex buffers {buffers:?} first bytes {first_bytes:?}; root views missing {missing:x?}; user data {:x?}; sources {user_sources:?}; roots set {set:?}",
             g.hash,
             st.viewports,
             st.scissors,
@@ -929,6 +1559,7 @@ impl Exec {
             if let Some(t) = crate::descriptor::target_view(h) {
                 if let Some(i) = self.images.get_mut(&(t.resource as usize)) {
                     i.last_draw.clone_from(&said);
+                    i.last_sources.clone_from(&sources);
                 }
                 *self.drawn_since.entry(t.resource as usize).or_default() += 1;
             }
@@ -936,7 +1567,7 @@ impl Exec {
         if !self.ran.contains(&g.hash) && self.ran.len() < 32 {
             self.ran.push(g.hash.clone());
         }
-        true
+        Ok(())
     }
 
     /// Records a dispatch of the title's compute `pipeline` with the root
@@ -950,31 +1581,62 @@ impl Exec {
         heaps: &[usize],
         groups: [u32; 3],
         indirect: Option<(u64, u32, u32)>,
-    ) -> bool {
+    ) -> Result<(), Skip> {
         use victory_shader::RootType;
         static OFF: OnceLock<bool> = OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_DISPATCH").is_some_and(|v| v == "0")) {
-            return false;
+            return Err(Skip::Disabled);
         }
-        let Some(compute) = crate::vk_title::compute(pipeline) else { return false };
+        let Some(compute) = crate::vk_title::compute(pipeline) else {
+            return Err(match crate::vk_title::failed(pipeline) {
+                Some(why) => Skip::NotConverted(why),
+                None if pipeline == 0 => Skip::NoPipelineSet,
+                None => Skip::NotMadeYet,
+            });
+        };
         if skipped(&compute.hash) {
-            return false;
+            return Err(Skip::Quarantined);
         }
         // Without its view heap a table offset would be an address: never run.
-        let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
-        if view_heap.is_none() && compute.host.user_data.iter().any(|u| matches!(u.root, RootType::Table)) {
-            return false;
+        let view_heap = heaps
+            .iter()
+            .filter_map(|&h| crate::descriptor::visible_heap(h))
+            .find(|h| !h.samplers);
+        if view_heap.is_none()
+            && compute
+                .host
+                .user_data
+                .iter()
+                .any(|u| matches!(u.root, RootType::Table))
+        {
+            return Err(Skip::NoViewHeap);
         }
-        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
+        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take())
+        else {
+            return Err(Skip::NoHeapSets);
+        };
         bindings.update(heaps, &mut memory, self);
-        refresh_tables(&mut bindings, &mut memory, self, &[&*compute.host], roots, heaps);
+        refresh_tables(
+            &mut bindings,
+            &mut memory,
+            self,
+            &[&*compute.host],
+            roots,
+            heaps,
+        );
         let gpu = self.gpu;
         let device = &gpu.device;
         let host = &compute.host;
         let user = user_words(host, roots, heaps, view_heap.as_ref(), bindings.views());
         let biased = biased_slots(host);
         // Set 0: the root views, over imported title memory.
-        let set0_layout = compute.pipeline.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
+        let set0_layout = compute
+            .pipeline
+            .layout
+            .set_layouts
+            .first()
+            .copied()
+            .or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
         let mut sets = Vec::new();
         if let Some(layout) = set0_layout {
             let input = crate::vk_root::HostRootInput {
@@ -983,10 +1645,20 @@ impl Exec {
                 root_srvs: &host.root_srvs,
                 root_uavs: &host.root_uavs,
             };
-            let Some(set) = root_set(gpu, self.pool, layout, &compute.pipeline.plan, &input, &biased, roots, &mut memory, &bindings) else {
+            let Some(set) = root_set(
+                gpu,
+                self.pool,
+                layout,
+                &compute.pipeline.plan,
+                &input,
+                &biased,
+                roots,
+                &mut memory,
+                &bindings,
+            ) else {
                 self.memory = Some(memory);
                 self.bindings = Some(bindings);
-                return false;
+                return Err(Skip::PoolFull);
             };
             sets.push(set);
         }
@@ -994,7 +1666,13 @@ impl Exec {
         if let Some(statics) = &compute.pipeline.statics {
             let layouts = [statics.layout];
             // SAFETY: as above; immutable samplers need no writes.
-            if let Ok(set) = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) } {
+            if let Ok(set) = unsafe {
+                device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.pool)
+                        .set_layouts(&layouts),
+                )
+            } {
                 sets.push(set[0]);
             }
         }
@@ -1004,12 +1682,17 @@ impl Exec {
                 let want = u64::from(stride) * u64::from(max);
                 match memory.buffer(address, want) {
                     Some((b, offset, available)) if offset.is_multiple_of(4) && stride >= 12 => {
-                        Some((b, offset, (available / u64::from(stride)).min(u64::from(max)) as u32, stride))
+                        Some((
+                            b,
+                            offset,
+                            (available / u64::from(stride)).min(u64::from(max)) as u32,
+                            stride,
+                        ))
                     }
                     _ => {
                         self.memory = Some(memory);
                         self.bindings = Some(bindings);
-                        return false;
+                        return Err(Skip::IndirectArguments);
                     }
                 }
             }
@@ -1023,14 +1706,22 @@ impl Exec {
             gpu.record_compute_dispatch(buffer, &compute.pipeline, &sets, &user, direct);
             if let Some((b, offset, count, stride)) = records {
                 for i in 0..count {
-                    device.cmd_dispatch_indirect(buffer, b, offset + u64::from(i) * u64::from(stride));
+                    device.cmd_dispatch_indirect(
+                        buffer,
+                        b,
+                        offset + u64::from(i) * u64::from(stride),
+                    );
                 }
             }
         }
         self.memory = Some(memory);
         self.bindings = Some(bindings);
         self.stats.dispatched += 1;
-        let mut bound: Vec<(u32, u64)> = roots.iter().filter(|(_, r)| r.address != 0).map(|(&s, r)| (s, r.address)).collect();
+        let mut bound: Vec<(u32, u64)> = roots
+            .iter()
+            .filter(|(_, r)| r.address != 0)
+            .map(|(&s, r)| (s, r.address))
+            .collect();
         bound.sort();
         if self.last.len() >= 4 {
             self.last.remove(0);
@@ -1038,12 +1729,15 @@ impl Exec {
         self.last.push(format!(
             "{} groups {groups:?} roots {:?}",
             compute.hash,
-            bound.iter().map(|(s, a)| format!("{s}:{a:#x}")).collect::<Vec<_>>()
+            bound
+                .iter()
+                .map(|(s, a)| format!("{s}:{a:#x}"))
+                .collect::<Vec<_>>()
         ));
         if !self.ran.contains(&compute.hash) && self.ran.len() < 32 {
             self.ran.push(compute.hash.clone());
         }
-        true
+        Ok(())
     }
 
     /// The image of `resource`, made if it has none; `None` for buffers and
@@ -1059,7 +1753,12 @@ impl Exec {
             // slots that named it are encoded again.
             let raw = ash::vk::Handle::as_raw(old.handle()) as usize;
             let mask = !(3usize << 62);
-            let dead: Vec<_> = self.views.keys().filter(|k| k.0 & mask == raw & mask).copied().collect();
+            let dead: Vec<_> = self
+                .views
+                .keys()
+                .filter(|k| k.0 & mask == raw & mask)
+                .copied()
+                .collect();
             for k in dead {
                 if let Some(v) = self.views.remove(&k) {
                     self.dead_views.push(v);
@@ -1081,7 +1780,8 @@ impl Exec {
                 .and_then(|spec| {
                     let mut info = spec.create_info();
                     // Copies and the present read and write every image.
-                    info.usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+                    info.usage |=
+                        vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
                     self.allocator
                         .create_image(&info, Location::DeviceLocal)
                         .map(|image| (image, spec))
@@ -1104,6 +1804,7 @@ impl Exec {
                             looked: 0,
                             writes: [0; 3],
                             last_draw: String::new(),
+                            last_sources: Vec::new(),
                             hot: None,
                         },
                     );
@@ -1137,7 +1838,10 @@ impl Exec {
         let barriers = [barrier];
         // SAFETY: recording; the image is ours.
         unsafe {
-            device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
+            device.cmd_pipeline_barrier2(
+                commands,
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
         }
         image.ready = true;
     }
@@ -1234,8 +1938,12 @@ impl Exec {
             }
             match cmd {
                 Cmd::ClearRtv { handle, color } => {
-                    let Some(view) = crate::descriptor::target_view(*handle) else { continue };
-                    let Some(image) = self.image(view.resource) else { continue };
+                    let Some(view) = crate::descriptor::target_view(*handle) else {
+                        continue;
+                    };
+                    let Some(image) = self.image(view.resource) else {
+                        continue;
+                    };
                     Self::prepare(device, buffer, image);
                     image.writes[0] += 1;
                     let range = vk::ImageSubresourceRange::default()
@@ -1263,9 +1971,18 @@ impl Exec {
                     }
                     work = true;
                 }
-                Cmd::ClearDsv { handle, flags, depth, stencil } => {
-                    let Some(view) = crate::descriptor::target_view(*handle) else { continue };
-                    let Some(image) = self.image(view.resource) else { continue };
+                Cmd::ClearDsv {
+                    handle,
+                    flags,
+                    depth,
+                    stencil,
+                } => {
+                    let Some(view) = crate::descriptor::target_view(*handle) else {
+                        continue;
+                    };
+                    let Some(image) = self.image(view.resource) else {
+                        continue;
+                    };
                     Self::prepare(device, buffer, image);
                     image.writes[0] += 1;
                     let mut aspect = vk::ImageAspectFlags::empty();
@@ -1290,7 +2007,10 @@ impl Exec {
                             buffer,
                             image.handle(),
                             vk::ImageLayout::GENERAL,
-                            &vk::ClearDepthStencilValue { depth: *depth, stencil: u32::from(*stencil) },
+                            &vk::ClearDepthStencilValue {
+                                depth: *depth,
+                                stencil: u32::from(*stencil),
+                            },
                             &[range],
                         );
                     }
@@ -1303,13 +2023,25 @@ impl Exec {
                         work = true;
                     }
                 }
-                Cmd::CopyTexture { dst, dst_sub, src, src_sub, at, area } => {
+                Cmd::CopyTexture {
+                    dst,
+                    dst_sub,
+                    src,
+                    src_sub,
+                    at,
+                    area,
+                } => {
                     if self.copy(buffer, *dst, *dst_sub, *src, *src_sub, *at, *area, false) {
                         self.wrote(*dst);
                         work = true;
                     }
                 }
-                Cmd::Resolve { dst, dst_sub, src, src_sub } => {
+                Cmd::Resolve {
+                    dst,
+                    dst_sub,
+                    src,
+                    src_sub,
+                } => {
                     if self.resolve(buffer, *dst, *dst_sub, *src, *src_sub) {
                         self.wrote(*dst);
                         work = true;
@@ -1320,8 +2052,25 @@ impl Exec {
                         work = true;
                     }
                 }
-                Cmd::CopyFootprint { to_texture, texture, sub, address, footprint, at, area } => {
-                    if self.copy_footprint(buffer, *to_texture, *texture, *sub, *address, *footprint, *at, *area) {
+                Cmd::CopyFootprint {
+                    to_texture,
+                    texture,
+                    sub,
+                    address,
+                    footprint,
+                    at,
+                    area,
+                } => {
+                    if self.copy_footprint(
+                        buffer,
+                        *to_texture,
+                        *texture,
+                        *sub,
+                        *address,
+                        *footprint,
+                        *at,
+                        *area,
+                    ) {
                         if *to_texture {
                             self.wrote(*texture);
                         }
@@ -1331,14 +2080,20 @@ impl Exec {
                 Cmd::Barrier => full_barrier(device, buffer),
                 Cmd::Pipeline(p) => {
                     if crate::vk_title::graphics(*p).is_some()
-                        || (crate::vk_title::compute(*p).is_none() && crate::pipeline::graphics_state(*p).is_some())
+                        || (crate::vk_title::compute(*p).is_none()
+                            && crate::pipeline::graphics_state(*p).is_some())
                     {
                         graphics_pipeline = *p;
                     } else {
                         compute_pipeline = *p;
                     }
                 }
-                Cmd::Constants { compute: false, slot, offset, values } => {
+                Cmd::Constants {
+                    compute: false,
+                    slot,
+                    offset,
+                    values,
+                } => {
                     let c = &mut graphics_roots.entry(*slot).or_default().constants;
                     let end = *offset as usize + values.len();
                     if c.len() < end {
@@ -1346,8 +2101,16 @@ impl Exec {
                     }
                     c[*offset as usize..end].copy_from_slice(values);
                 }
-                Cmd::Table { compute: false, slot, handle } => graphics_roots.entry(*slot).or_default().table = *handle,
-                Cmd::View { compute: false, slot, address } => graphics_roots.entry(*slot).or_default().address = *address,
+                Cmd::Table {
+                    compute: false,
+                    slot,
+                    handle,
+                } => graphics_roots.entry(*slot).or_default().table = *handle,
+                Cmd::View {
+                    compute: false,
+                    slot,
+                    address,
+                } => graphics_roots.entry(*slot).or_default().address = *address,
                 Cmd::Targets { rtvs, dsv } => {
                     st.rtvs.clone_from(rtvs);
                     st.dsv = *dsv;
@@ -1358,14 +2121,23 @@ impl Exec {
                 Cmd::BlendFactor(f) => st.blend = Some(*f),
                 Cmd::StencilRef(v) => st.stencil = *v,
                 Cmd::DepthBounds(min, max) => st.bounds = Some((*min, *max)),
-                Cmd::IndexBuffer { address, size, format } => st.index = (*address, *size, *format),
+                Cmd::IndexBuffer {
+                    address,
+                    size,
+                    format,
+                } => st.index = (*address, *size, *format),
                 Cmd::VertexBuffers { start, views } => {
                     for (i, v) in views.iter().enumerate() {
                         st.vertex_buffers.insert(start + i as u32, *v);
                     }
                 }
                 Cmd::Heaps(h) => heaps.clone_from(h),
-                Cmd::Constants { compute: true, slot, offset, values } => {
+                Cmd::Constants {
+                    compute: true,
+                    slot,
+                    offset,
+                    values,
+                } => {
                     let c = &mut roots.entry(*slot).or_default().constants;
                     let end = *offset as usize + values.len();
                     if c.len() < end {
@@ -1373,43 +2145,124 @@ impl Exec {
                     }
                     c[*offset as usize..end].copy_from_slice(values);
                 }
-                Cmd::Table { compute: true, slot, handle } => roots.entry(*slot).or_default().table = *handle,
-                Cmd::View { compute: true, slot, address } => roots.entry(*slot).or_default().address = *address,
+                Cmd::Table {
+                    compute: true,
+                    slot,
+                    handle,
+                } => roots.entry(*slot).or_default().table = *handle,
+                Cmd::View {
+                    compute: true,
+                    slot,
+                    address,
+                } => roots.entry(*slot).or_default().address = *address,
                 Cmd::Dispatch { x, y, z } => {
-                    if self.dispatch(buffer, compute_pipeline, &roots, &heaps, [*x, *y, *z], None) {
+                    let result =
+                        self.dispatch(buffer, compute_pipeline, &roots, &heaps, [*x, *y, *z], None);
+                    if self.note_dispatch("dispatch", compute_pipeline, result) {
                         work = true;
                     } else {
                         self.stats.not_run += 1;
                     }
                 }
-                Cmd::Indirect { kind: 2, address, stride, max, count } => {
+                Cmd::Indirect {
+                    kind: 2,
+                    address,
+                    stride,
+                    max,
+                    count,
+                } => {
                     // shortcut: a counted dispatch would run every record up
                     // to the most; the count is the card's to know. Left out.
-                    if count.is_none() && self.dispatch(buffer, compute_pipeline, &roots, &heaps, [0; 3], Some((*address, *stride, *max))) {
+                    let result = if count.is_some() {
+                        Err(Skip::CountedDispatch)
+                    } else {
+                        self.dispatch(
+                            buffer,
+                            compute_pipeline,
+                            &roots,
+                            &heaps,
+                            [0; 3],
+                            Some((*address, *stride, *max)),
+                        )
+                    };
+                    if self.note_dispatch("indirect dispatch", compute_pipeline, result) {
                         work = true;
                     } else {
                         self.stats.not_run += 1;
                     }
                 }
-                Cmd::Indirect { kind, address, stride, max, count } => {
-                    let call = Call::Indirect { kind: *kind, address: *address, stride: *stride, max: *max, count: *count };
-                    if self.draw(buffer, graphics_pipeline, &graphics_roots, &heaps, &st, &mut open, call) {
+                Cmd::Indirect {
+                    kind,
+                    address,
+                    stride,
+                    max,
+                    count,
+                } => {
+                    let call = Call::Indirect {
+                        kind: *kind,
+                        address: *address,
+                        stride: *stride,
+                        max: *max,
+                        count: *count,
+                    };
+                    let result = self.draw(
+                        buffer,
+                        graphics_pipeline,
+                        &graphics_roots,
+                        &heaps,
+                        &st,
+                        &mut open,
+                        call,
+                    );
+                    if self.note_draw(call, graphics_pipeline, &st, result) {
                         work = true;
                     } else {
                         self.stats.not_run += 1;
                     }
                 }
-                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } | Cmd::DispatchMeshIndirect { .. } => {
+                Cmd::Draw { .. }
+                | Cmd::DrawIndexed { .. }
+                | Cmd::DispatchMesh { .. }
+                | Cmd::DispatchMeshIndirect { .. } => {
                     let call = match *cmd {
-                        Cmd::Draw { vertices, instances, first, first_instance } => Call::Draw { vertices, instances, first, first_instance },
-                        Cmd::DrawIndexed { indices, instances, first, base, first_instance } => {
-                            Call::Indexed { indices, instances, first, base, first_instance }
-                        }
+                        Cmd::Draw {
+                            vertices,
+                            instances,
+                            first,
+                            first_instance,
+                        } => Call::Draw {
+                            vertices,
+                            instances,
+                            first,
+                            first_instance,
+                        },
+                        Cmd::DrawIndexed {
+                            indices,
+                            instances,
+                            first,
+                            base,
+                            first_instance,
+                        } => Call::Indexed {
+                            indices,
+                            instances,
+                            first,
+                            base,
+                            first_instance,
+                        },
                         Cmd::DispatchMesh { x } => Call::Mesh { x },
                         Cmd::DispatchMeshIndirect { address } => Call::MeshIndirect { address },
                         _ => unreachable!(),
                     };
-                    if self.draw(buffer, graphics_pipeline, &graphics_roots, &heaps, &st, &mut open, call) {
+                    let result = self.draw(
+                        buffer,
+                        graphics_pipeline,
+                        &graphics_roots,
+                        &heaps,
+                        &st,
+                        &mut open,
+                        call,
+                    );
+                    if self.note_draw(call, graphics_pipeline, &st, result) {
                         work = true;
                     } else {
                         self.stats.not_run += 1;
@@ -1480,7 +2333,9 @@ impl Exec {
                 None => return false,
             }
         }
-        let (Some(s), Some(d)) = (self.images.get(&src), self.images.get(&dst)) else { return false };
+        let (Some(s), Some(d)) = (self.images.get(&src), self.images.get(&dst)) else {
+            return false;
+        };
         if s.aspect != d.aspect {
             return false;
         }
@@ -1503,7 +2358,11 @@ impl Exec {
             let d_size = size(d.extent, d_mip);
             let (offset, mut extent) = match area {
                 Some([l, t, f, r, b, k]) => (
-                    vk::Offset3D { x: l as i32, y: t as i32, z: f as i32 },
+                    vk::Offset3D {
+                        x: l as i32,
+                        y: t as i32,
+                        z: f as i32,
+                    },
                     vk::Extent3D {
                         width: r.saturating_sub(l),
                         height: b.saturating_sub(t),
@@ -1530,7 +2389,11 @@ impl Exec {
                     .src_subresource(layers(s_mip, s_layer))
                     .src_offset(offset)
                     .dst_subresource(layers(d_mip, d_layer))
-                    .dst_offset(vk::Offset3D { x: at[0] as i32, y: at[1] as i32, z: at[2] as i32 })
+                    .dst_offset(vk::Offset3D {
+                        x: at[0] as i32,
+                        y: at[1] as i32,
+                        z: at[2] as i32,
+                    })
                     .extent(extent),
             );
         }
@@ -1539,7 +2402,14 @@ impl Exec {
         }
         // SAFETY: recording; both images are in GENERAL.
         unsafe {
-            device.cmd_copy_image(buffer, s.handle(), vk::ImageLayout::GENERAL, d.handle(), vk::ImageLayout::GENERAL, &regions);
+            device.cmd_copy_image(
+                buffer,
+                s.handle(),
+                vk::ImageLayout::GENERAL,
+                d.handle(),
+                vk::ImageLayout::GENERAL,
+                &regions,
+            );
         }
         self.stats.copies += 1;
         true
@@ -1558,7 +2428,8 @@ fn whole(image: &Image) -> vk::ImageSubresourceRange {
 /// `VICTORY_VK_QUARANTINE` names the file (default `vulkan-quarantine.txt`
 /// in the working directory); delete it to try them all again.
 fn quarantine_file() -> std::path::PathBuf {
-    std::env::var_os("VICTORY_VK_QUARANTINE").map_or_else(|| "vulkan-quarantine.txt".into(), Into::into)
+    std::env::var_os("VICTORY_VK_QUARANTINE")
+        .map_or_else(|| "vulkan-quarantine.txt".into(), Into::into)
 }
 
 /// `VICTORY_VK_DISPATCH_SKIP=<hash>,...` and the quarantine: compute
@@ -1597,7 +2468,9 @@ fn quarantine(hashes: &[String]) {
         .open(quarantine_file())
         .and_then(|mut f| hashes.iter().try_for_each(|h| writeln!(f, "{h}")));
     match added {
-        Ok(()) => tracing::error!(?hashes, file = %quarantine_file().display(), "quarantined: the next run leaves these compute pipelines out"),
+        Ok(()) => {
+            tracing::error!(?hashes, file = %quarantine_file().display(), "quarantined: the next run leaves these compute pipelines out")
+        }
         Err(e) => tracing::warn!("the quarantine could not be written ({e})"),
     }
 }
@@ -1608,7 +2481,10 @@ static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Runs the commands of `lists`, in order, as one submission.
 pub(crate) fn execute(lists: &[This]) {
     let Some(exec) = exec() else { return };
-    let cmds: Vec<Cmd> = lists.iter().flat_map(|&l| crate::list::commands(l)).collect();
+    let cmds: Vec<Cmd> = lists
+        .iter()
+        .flat_map(|&l| crate::list::commands(l))
+        .collect();
     if cmds.is_empty() {
         return;
     }
@@ -1629,7 +2505,9 @@ pub(crate) fn execute(lists: &[This]) {
                 "a Vulkan submission failed ({e:?}); the compute pipelines it dispatched (by shader hash; VICTORY_VK_DISPATCH_SKIP leaves some out, VICTORY_VK_DISPATCH=0 all)"
             )
         });
-        if e == vk::Result::ERROR_DEVICE_LOST && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if e == vk::Result::ERROR_DEVICE_LOST
+            && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             tracing::error!(last_dispatches = ?exec.last, "what the failing submission's last dispatches were given");
             match exec.gpu.fault_report() {
                 Some((description, addresses)) => {
@@ -1638,15 +2516,26 @@ pub(crate) fn execute(lists: &[This]) {
                         .iter()
                         .map(|&(kind, at, precision)| {
                             let title = memory.and_then(|m| m.title_address_of(at));
-                            format!("{kind:?} at {at:#x} (+-{precision:#x}) = {}", title.map_or("no title memory import".to_owned(), |t| format!("title {t:#x}")))
+                            format!(
+                                "{kind:?} at {at:#x} (+-{precision:#x}) = {}",
+                                title.map_or("no title memory import".to_owned(), |t| format!(
+                                    "title {t:#x}"
+                                ))
+                            )
                         })
                         .collect();
                     tracing::error!(description, ?faults, "the device's fault report");
                 }
-                None => tracing::error!("no fault report from the device (VK_EXT_device_fault not offered)"),
+                None => tracing::error!(
+                    "no fault report from the device (VK_EXT_device_fault not offered)"
+                ),
             }
             if let Some(memory) = exec.memory.as_ref() {
-                let windows: Vec<String> = memory.windows().iter().map(|(b, l, d)| format!("title {b:#x}+{l:#x} at card {d:#x}")).collect();
+                let windows: Vec<String> = memory
+                    .windows()
+                    .iter()
+                    .map(|(b, l, d)| format!("title {b:#x}+{l:#x} at card {d:#x}"))
+                    .collect();
                 tracing::error!(imports = ?windows, "title memory imported at the time");
             }
             quarantine(&exec.ran);
@@ -1663,7 +2552,12 @@ pub(crate) fn presented(resource: This) -> Option<(vk::Image, vk::Extent2D, vk::
 /// What has written the image of `resource` so far: clears, draws (as a
 /// target), copies and uploads, and the last draw; `None` without an image.
 pub(crate) fn writes_to(resource: This) -> Option<([u64; 3], String)> {
-    exec()?.lock().unwrap_or_else(|e| e.into_inner()).images.get(&(resource as usize)).map(|i| (i.writes, i.last_draw.clone()))
+    exec()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .images
+        .get(&(resource as usize))
+        .map(|i| (i.writes, i.last_draw.clone()))
 }
 
 /// What the image of `resource` holds now, read back: how many of its
@@ -1679,42 +2573,106 @@ pub(crate) fn probe(resource: This) -> Option<(u64, [u8; 4])> {
 /// that are not all zero, all texels, and the centre texel's bytes; `None`
 /// for images that cannot be read so (compressed, multisampled, depth).
 fn probe_image(exec: &Exec, key: usize) -> Option<(u64, u64, Vec<u8>)> {
+    // `VICTORY_VK_PROBE=0`: no read backs (each waits for the card).
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_PROBE").is_some_and(|v| v == "0")) {
+        return None;
+    }
     let gpu = exec.gpu;
-    let image = exec.images.get(&key).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
+    let image = exec
+        .images
+        .get(&key)
+        .filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
     let texel = texel_bytes(image.format) as usize;
     if texel == 0 || is_compressed(image.format) {
         return None;
     }
     let (handle, width, height) = (image.handle(), image.extent.width, image.extent.height);
     let bytes = u64::from(width) * u64::from(height) * texel as u64;
-    let out = exec.allocator.create_buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).ok()?;
+    let out = exec
+        .allocator
+        .create_buffer(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            Location::Readback,
+        )
+        .ok()?;
     let mut c = gpu.create_command_context().ok()?;
     let region = vk::BufferImageCopy::default()
-        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-        .image_extent(vk::Extent3D { width, height, depth: 1 });
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
     // SAFETY: recording; the image is in GENERAL, the buffer holds it.
     unsafe {
-        gpu.device.cmd_copy_image_to_buffer(c.buffer, handle, vk::ImageLayout::GENERAL, out.buffer, &[region]);
+        gpu.device.cmd_copy_image_to_buffer(
+            c.buffer,
+            handle,
+            vk::ImageLayout::GENERAL,
+            out.buffer,
+            &[region],
+        );
         c.end().ok()?;
     }
     gpu.submit_command_buffers(&[c.buffer]).ok()?;
     let mut pixels = vec![0u8; bytes as usize];
     out.read(0, &mut pixels).ok()?;
-    let nonzero = pixels.chunks_exact(texel).filter(|p| p.iter().any(|&b| b != 0)).count() as u64;
+    let nonzero = pixels
+        .chunks_exact(texel)
+        .filter(|p| p.iter().any(|&b| b != 0))
+        .count() as u64;
     let centre = ((height / 2) as usize * width as usize + (width / 2) as usize) * texel;
-    Some((nonzero, u64::from(width) * u64::from(height), pixels[centre..centre + texel].to_vec()))
+    Some((
+        nonzero,
+        u64::from(width) * u64::from(height),
+        pixels[centre..centre + texel].to_vec(),
+    ))
 }
 
 /// Whether `format` is block compressed.
 fn is_compressed(format: vk::Format) -> bool {
-    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
+    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw())
+        .contains(&format.as_raw())
+}
+
+/// What ran since the last call, by kind; what was skipped, by kind and
+/// reason, with a few described; the targets draws rendered to (formats,
+/// sizes, depth), most used first.
+pub(crate) fn work_report() -> Vec<String> {
+    let Some(exec) = exec() else {
+        return Vec::new();
+    };
+    let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
+    let t = std::mem::take(&mut exec.tally);
+    let mut lines = vec![
+        format!("run: {:?}", t.run),
+        format!("skipped: {:?}", t.skipped),
+    ];
+    let mut targets: Vec<(String, u64)> = t.targets.into_iter().collect();
+    targets.sort_by_key(|x| std::cmp::Reverse(x.1));
+    lines.extend(
+        targets
+            .into_iter()
+            .take(8)
+            .map(|(what, n)| format!("{n} draws to {what}")),
+    );
+    lines.extend(t.samples);
+    lines
 }
 
 /// The images draws rendered to since the last call, most drawn first (at
 /// most 16): size, format, draws, the last draw's pipeline, and what the
 /// image holds (texels not all zero of all, the centre texel), for the log.
 pub(crate) fn targets_report() -> Vec<String> {
-    let Some(exec) = exec() else { return Vec::new() };
+    let Some(exec) = exec() else {
+        return Vec::new();
+    };
     let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
     let mut drawn: Vec<(usize, u64)> = std::mem::take(&mut exec.drawn_since).into_iter().collect();
     drawn.sort_by_key(|d| std::cmp::Reverse(d.1));
@@ -1724,18 +2682,61 @@ pub(crate) fn targets_report() -> Vec<String> {
         .filter_map(|(key, draws)| {
             let i = exec.images.get(&key)?;
             let pipeline = i.last_draw.split(' ').next().unwrap_or("").to_owned();
-            let line = format!("{:#x} {}x{} {:?}: {draws} draws, last {pipeline}", key, i.extent.width, i.extent.height, i.format);
-            Some(match probe_image(&exec, key) {
-                Some((nonzero, all, centre)) => format!("{line}; {nonzero} of {all} texels not zero, centre {centre:?}"),
+            let line = format!(
+                "{:#x} {}x{} {:?}: {draws} draws, last {pipeline}",
+                key, i.extent.width, i.extent.height, i.format
+            );
+            let mut line = match probe_image(&exec, key) {
+                Some((nonzero, all, centre)) => {
+                    format!("{line}; {nonzero} of {all} texels not zero, centre {centre:?}")
+                }
                 None => line,
-            })
+            };
+            // What the last draw read: each table's first slot, and the
+            // texture there (its image, and what that holds).
+            for (slot, summary, resource) in &i.last_sources {
+                line.push_str(&format!("; reads slot {slot}: {summary}"));
+                if let Some(r) = resource {
+                    match exec.images.get(r) {
+                        Some(t) => {
+                            line.push_str(&format!(
+                                " = image {}x{} {:?} uploads looked {}",
+                                t.extent.width,
+                                t.extent.height,
+                                t.format,
+                                t.content.is_some()
+                            ));
+                            if let Some((nonzero, all, _)) = probe_image(&exec, *r) {
+                                line.push_str(&format!(", {nonzero} of {all} texels not zero"));
+                            }
+                        }
+                        None => line.push_str(&format!(
+                            " = no image{}",
+                            exec.refused
+                                .get(r)
+                                .map_or(String::new(), |(_, why)| format!(" ({why})"))
+                        )),
+                    }
+                }
+            }
+            Some(line)
         })
         .collect()
 }
 
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
-    let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
-    Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
+    let image = exec
+        .images
+        .get(&(resource as usize))
+        .filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
+    Some((
+        image.handle(),
+        vk::Extent2D {
+            width: image.extent.width,
+            height: image.extent.height,
+        },
+        image.format,
+    ))
 }
 
 /// View heap slots looked at again per submission (the whole heap of a
@@ -1761,19 +2762,35 @@ fn refresh_tables(
         if !matches!(u.root, victory_shader::RootType::Table) {
             continue;
         }
-        let Some(table) = roots.get(&u32::from(u.slot)).map(|r| r.table).filter(|&t| t != 0) else { continue };
+        let Some(table) = roots
+            .get(&u32::from(u.slot))
+            .map(|r| r.table)
+            .filter(|&t| t != 0)
+        else {
+            continue;
+        };
         if seen.contains(&table) {
             continue;
         }
         seen.push(table);
-        let Some(heap) = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
-            let step = if h.samplers { 16 } else { 32 };
-            (h.start..h.start + u64::from(h.count) * step).contains(&table)
-        }) else {
+        let Some(heap) = heaps
+            .iter()
+            .filter_map(|&h| crate::descriptor::visible_heap(h))
+            .find(|h| {
+                let step = if h.samplers { 16 } else { 32 };
+                (h.start..h.start + u64::from(h.count) * step).contains(&table)
+            })
+        else {
             continue;
         };
         let step = if heap.samplers { 16 } else { 32 };
-        bindings.refresh(heap.samplers, ((table - heap.start) / step) as u32, TABLE_WINDOW, memory, images);
+        bindings.refresh(
+            heap.samplers,
+            ((table - heap.start) / step) as u32,
+            TABLE_WINDOW,
+            memory,
+            images,
+        );
     }
 }
 
@@ -1788,16 +2805,24 @@ fn user_words(
     use victory_shader::RootType;
     let mut user = vec![0u32; host.user_data_dwords() as usize];
     for u in &host.user_data {
-        let Some(at) = user.get_mut(u.index as usize) else { continue };
+        let Some(at) = user.get_mut(u.index as usize) else {
+            continue;
+        };
         let root = roots.get(&u32::from(u.slot));
         *at = match u.root {
-            RootType::Constants => root.and_then(|r| r.constants.get(u.dword as usize)).copied().unwrap_or(0),
+            RootType::Constants => root
+                .and_then(|r| r.constants.get(u.dword as usize))
+                .copied()
+                .unwrap_or(0),
             // A table outside the bound heaps reads slot 0, never past the arrays.
             RootType::Table => root.map_or(0, |r| {
-                let bound = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
-                    let step = if h.samplers { 16 } else { 32 };
-                    (h.start..h.start + u64::from(h.count) * step).contains(&r.table)
-                });
+                let bound = heaps
+                    .iter()
+                    .filter_map(|&h| crate::descriptor::visible_heap(h))
+                    .find(|h| {
+                        let step = if h.samplers { 16 } else { 32 };
+                        (h.start..h.start + u64::from(h.count) * step).contains(&r.table)
+                    });
                 bound.map_or(0, |h| (r.table - h.start) as u32)
             }),
             RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
@@ -1811,7 +2836,11 @@ fn user_words(
 /// Root views `host` reads through a view that begins on 16 bytes, adding
 /// the difference (`USER_VIEW_BIAS`).
 fn biased_slots(host: &victory_shader::emit::HostShader) -> Vec<u8> {
-    host.user_data.iter().filter(|u| u.root == victory_shader::RootType::Other(USER_VIEW_BIAS)).map(|u| u.slot).collect()
+    host.user_data
+        .iter()
+        .filter(|u| u.root == victory_shader::RootType::Other(USER_VIEW_BIAS))
+        .map(|u| u.slot)
+        .collect()
 }
 
 std::thread_local! {
@@ -1838,7 +2867,14 @@ fn root_set(
     LAST_MISSING.with(|l| l.borrow_mut().clear());
     let layouts = [layout];
     // SAFETY: the pool is ours; reset after the submission.
-    let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)) }.ok()?[0];
+    let set = unsafe {
+        device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts),
+        )
+    }
+    .ok()?[0];
     let (_, root_bindings) = crate::vk_root::host_root(
         input,
         victory_shader::emit::USER_DATA_SPACE,
@@ -1848,32 +2884,68 @@ fn root_set(
     let mapped = crate::vk_root::map_bindings(plan, &root_bindings);
     let mut infos = Vec::new();
     // SAFETY: a plain query.
-    let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+    let limits = unsafe {
+        gpu.instance
+            .get_physical_device_properties(gpu.physical_device)
+    }
+    .limits;
     let align = |uniform: bool| {
-        if uniform { limits.min_uniform_buffer_offset_alignment } else { limits.min_storage_buffer_offset_alignment }.max(1)
+        if uniform {
+            limits.min_uniform_buffer_offset_alignment
+        } else {
+            limits.min_storage_buffer_offset_alignment
+        }
+        .max(1)
     };
-    let null = vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
+    let null = vk::DescriptorBufferInfo {
+        buffer: vk::Buffer::null(),
+        offset: 0,
+        range: vk::WHOLE_SIZE,
+    };
     for m in &mapped {
-        let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else { continue };
+        let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else {
+            continue;
+        };
         let uniform = m.class == crate::vk_root::RangeKind::Cbv;
         let srv = m.class == crate::vk_root::RangeKind::Srv;
         // Ours, not the title's: the strides table.
-        if srv && (m.register == u32::from(SLOT_STRIDES) || m.register == u32::from(SLOT_TABLE_STRIDES)) {
+        if srv
+            && (m.register == u32::from(SLOT_STRIDES)
+                || m.register == u32::from(SLOT_TABLE_STRIDES))
+        {
             match bindings.strides() {
-                Some((buffer, range)) => infos.push((binding, false, vk::DescriptorBufferInfo { buffer, offset: 0, range })),
+                Some((buffer, range)) => infos.push((
+                    binding,
+                    false,
+                    vk::DescriptorBufferInfo {
+                        buffer,
+                        offset: 0,
+                        range,
+                    },
+                )),
                 None if gpu.null_descriptors => infos.push((binding, false, null)),
                 None => {}
             }
             continue;
         }
         let address = roots.get(&m.register).map_or(0, |r| r.address);
-        let bias = if !uniform && biased.contains(&(m.register as u8)) { address & 15 } else { 0 };
+        let bias = if !uniform && biased.contains(&(m.register as u8)) {
+            address & 15
+        } else {
+            0
+        };
         let info = match memory.buffer(address - bias, 16) {
-            Some((b, offset, available)) if offset % align(uniform) == 0 => vk::DescriptorBufferInfo {
-                buffer: b,
-                offset,
-                range: available.min(if uniform { 65536 } else { u64::from(limits.max_storage_buffer_range) }),
-            },
+            Some((b, offset, available)) if offset % align(uniform) == 0 => {
+                vk::DescriptorBufferInfo {
+                    buffer: b,
+                    offset,
+                    range: available.min(if uniform {
+                        65536
+                    } else {
+                        u64::from(limits.max_storage_buffer_range)
+                    }),
+                }
+            }
             Some(_) => {
                 once_misaligned(address, uniform);
                 if gpu.null_descriptors { null } else { continue }
@@ -1892,7 +2964,11 @@ fn root_set(
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(*binding)
-                .descriptor_type(if *uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                .descriptor_type(if *uniform {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                } else {
+                    vk::DescriptorType::STORAGE_BUFFER
+                })
                 .buffer_info(std::slice::from_ref(info))
         })
         .collect();
@@ -1920,7 +2996,12 @@ fn full_barrier(device: &ash::Device, buffer: vk::CommandBuffer) {
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     // SAFETY: recording, outside a render scope.
-    unsafe { device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            buffer,
+            &vk::DependencyInfo::default().memory_barriers(&barrier),
+        )
+    };
 }
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as a Vulkan topology.
@@ -1942,8 +3023,16 @@ fn topology(d3d: u32) -> vk::PrimitiveTopology {
 
 /// A user-data dword the host computes (`RootType::Other(kind)`), from the
 /// root argument of its slot.
-fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crate::descriptor::VisibleHeap>, views: u32) -> u32 {
-    use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS};
+fn host_word(
+    kind: u32,
+    root: Option<&Root>,
+    dword: u32,
+    view_heap: Option<&crate::descriptor::VisibleHeap>,
+    views: u32,
+) -> u32 {
+    use victory_shader::emit::{
+        USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+    };
     let half = |v: u64, high: bool| if high { (v >> 32) as u32 } else { v as u32 };
     match kind {
         // shortcut: no copies of title memory by address yet; the copies'
@@ -1953,7 +3042,9 @@ fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crat
         // All of every group.
         USER_DISPATCH_THREADS_X => 0,
         USER_VIEW_BIAS => root.map_or(0, |r| (r.address & 15) as u32),
-        k if k == USER_ROOT_ADDRESS || k == USER_ROOT_ADDRESS + 1 => root.map_or(0, |r| half(r.address, k != USER_ROOT_ADDRESS)),
+        k if k == USER_ROOT_ADDRESS || k == USER_ROOT_ADDRESS + 1 => {
+            root.map_or(0, |r| half(r.address, k != USER_ROOT_ADDRESS))
+        }
         k if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
             let Some(r) = root else { return 0 };
             if r.table == 0 || view_heap.is_none() {
@@ -1969,7 +3060,10 @@ fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crat
             let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
             if !said.contains(&kind) {
                 said.push(kind);
-                tracing::warn!(kind = format_args!("{kind:#x}"), "a shader reads a host value the Vulkan path does not know: 0");
+                tracing::warn!(
+                    kind = format_args!("{kind:#x}"),
+                    "a shader reads a host value the Vulkan path does not know: 0"
+                );
             }
             0
         }
@@ -1981,7 +3075,11 @@ fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crat
 fn once_misaligned(address: u64, uniform: bool) {
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        tracing::warn!(address = format_args!("{address:#x}"), uniform, "a root view is not aligned for Vulkan: bound null");
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            uniform,
+            "a root view is not aligned for Vulkan: bound null"
+        );
     }
 }
 
@@ -1991,21 +3089,67 @@ fn texel_bytes(format: vk::Format) -> u32 {
     use vk::Format as F;
     match format {
         F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT => 1,
-        F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R16_SFLOAT | F::R16_UNORM | F::R16_SNORM
-        | F::R16_UINT | F::R16_SINT | F::D16_UNORM | F::R5G6B5_UNORM_PACK16 | F::A1R5G5B5_UNORM_PACK16
+        F::R8G8_UNORM
+        | F::R8G8_SNORM
+        | F::R8G8_UINT
+        | F::R8G8_SINT
+        | F::R16_SFLOAT
+        | F::R16_UNORM
+        | F::R16_SNORM
+        | F::R16_UINT
+        | F::R16_SINT
+        | F::D16_UNORM
+        | F::R5G6B5_UNORM_PACK16
+        | F::A1R5G5B5_UNORM_PACK16
         | F::B4G4R4A4_UNORM_PACK16 => 2,
-        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::R8G8B8A8_UINT | F::R8G8B8A8_SNORM | F::R8G8B8A8_SINT
-        | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32
-        | F::B10G11R11_UFLOAT_PACK32 | F::E5B9G9R9_UFLOAT_PACK32 | F::R16G16_SFLOAT | F::R16G16_UNORM
-        | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT
-        | F::D32_SFLOAT | F::D24_UNORM_S8_UINT => 4,
-        F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT
-        | F::R16G16B16A16_SINT | F::R32G32_SFLOAT | F::R32G32_UINT | F::R32G32_SINT | F::D32_SFLOAT_S8_UINT
-        | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SRGB
+        | F::R8G8B8A8_UINT
+        | F::R8G8B8A8_SNORM
+        | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_UNORM
+        | F::B8G8R8A8_SRGB
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::A2B10G10R10_UINT_PACK32
+        | F::B10G11R11_UFLOAT_PACK32
+        | F::E5B9G9R9_UFLOAT_PACK32
+        | F::R16G16_SFLOAT
+        | F::R16G16_UNORM
+        | F::R16G16_SNORM
+        | F::R16G16_UINT
+        | F::R16G16_SINT
+        | F::R32_SFLOAT
+        | F::R32_UINT
+        | F::R32_SINT
+        | F::D32_SFLOAT
+        | F::D24_UNORM_S8_UINT => 4,
+        F::R16G16B16A16_SFLOAT
+        | F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_UINT
+        | F::R16G16B16A16_SINT
+        | F::R32G32_SFLOAT
+        | F::R32G32_UINT
+        | F::R32G32_SINT
+        | F::D32_SFLOAT_S8_UINT
+        | F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK
+        | F::BC4_UNORM_BLOCK
+        | F::BC4_SNORM_BLOCK => 8,
         F::R32G32B32_SFLOAT | F::R32G32B32_UINT | F::R32G32B32_SINT => 12,
-        F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::BC2_UNORM_BLOCK
-        | F::BC2_SRGB_BLOCK | F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK | F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK
-        | F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK | F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => 16,
+        F::R32G32B32A32_SFLOAT
+        | F::R32G32B32A32_UINT
+        | F::R32G32B32A32_SINT
+        | F::BC2_UNORM_BLOCK
+        | F::BC2_SRGB_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC3_SRGB_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK
+        | F::BC7_SRGB_BLOCK => 16,
         _ => 0,
     }
 }
@@ -2015,22 +3159,51 @@ impl Images for Exec {
         std::mem::take(&mut self.stale)
     }
 
-    fn view_of(&mut self, resource: usize, format: u32, shape: crate::vk_bind::Shape, storage: bool) -> Option<vk::ImageView> {
+    fn view_of(
+        &mut self,
+        resource: usize,
+        format: u32,
+        shape: crate::vk_bind::Shape,
+        storage: bool,
+    ) -> Option<vk::ImageView> {
         use crate::vk_bind::Dim;
         use vk::ImageViewType as T;
         let gpu = self.gpu;
         let (handle, own_format, all_mips, depth, layers, own_aspect, ready, flags, desc) = {
             let i = self.image(resource as This)?;
-            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready, i.desc.flags, i.desc)
+            (
+                i.handle(),
+                i.format,
+                i.mips,
+                i.extent.depth,
+                i.layers,
+                i.aspect,
+                i.ready,
+                i.desc.flags,
+                i.desc,
+            )
         };
         // The view's dimension, as the shader declares it, must fit the
         // image: one that does not is a null descriptor (reads zeros).
-        let (one_d, three_d, multisampled) = (desc.dimension == 2, desc.dimension == 4, desc.samples > 1);
+        let (one_d, three_d, multisampled) =
+            (desc.dimension == 2, desc.dimension == 4, desc.samples > 1);
         let cube = desc.dimension == 3 && layers >= 6 && !multisampled;
         let view_type = match shape.dim {
             None if three_d => T::TYPE_3D,
-            None if one_d => if layers > 1 { T::TYPE_1D_ARRAY } else { T::TYPE_1D },
-            None => if layers > 1 { T::TYPE_2D_ARRAY } else { T::TYPE_2D },
+            None if one_d => {
+                if layers > 1 {
+                    T::TYPE_1D_ARRAY
+                } else {
+                    T::TYPE_1D
+                }
+            }
+            None => {
+                if layers > 1 {
+                    T::TYPE_2D_ARRAY
+                } else {
+                    T::TYPE_2D
+                }
+            }
             Some(Dim::D1) if one_d => T::TYPE_1D,
             Some(Dim::D1Array) if one_d => T::TYPE_1D_ARRAY,
             Some(Dim::D2) if !one_d && !three_d && !multisampled => T::TYPE_2D,
@@ -2061,7 +3234,13 @@ impl Images for Exec {
         // image's own.
         // Depth and stencil images are viewed in their own format.
         let format = match vk_resource::format(format) {
-            Some(f) if format != 0 && own_aspect == vk::ImageAspectFlags::COLOR && texel_bytes(f) == texel_bytes(own_format) => f,
+            Some(f)
+                if format != 0
+                    && own_aspect == vk::ImageAspectFlags::COLOR
+                    && texel_bytes(f) == texel_bytes(own_format) =>
+            {
+                f
+            }
             _ => own_format,
         };
         // Storage needs the unordered-access flag (the image's usage) and a
@@ -2071,7 +3250,11 @@ impl Images for Exec {
                 return None;
             }
             // SAFETY: a plain query.
-            let features = unsafe { gpu.instance.get_physical_device_format_properties(gpu.physical_device, format) }.optimal_tiling_features;
+            let features = unsafe {
+                gpu.instance
+                    .get_physical_device_format_properties(gpu.physical_device, format)
+            }
+            .optimal_tiling_features;
             if !features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
                 return None;
             }
@@ -2081,14 +3264,30 @@ impl Images for Exec {
         let mip = mip.min(all_mips - 1);
         let mips = mips.min(all_mips - mip).max(1);
         let mips = if multisampled { 1 } else { mips };
-        let shape = crate::vk_bind::Shape { dim: shape.dim, mip, mips, layer, layers: layer_count };
-        let key = (ash::vk::Handle::as_raw(handle) as usize | usize::from(storage) << 63, format, mip, mips, Some(shape));
+        let shape = crate::vk_bind::Shape {
+            dim: shape.dim,
+            mip,
+            mips,
+            layer,
+            layers: layer_count,
+        };
+        let key = (
+            ash::vk::Handle::as_raw(handle) as usize | usize::from(storage) << 63,
+            format,
+            mip,
+            mips,
+            Some(shape),
+        );
         if let Some(&v) = self.views.get(&key) {
             return Some(v);
         }
         let _ = depth;
         // Depth and stencil images are read through their depth.
-        let aspect = if own_aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { own_aspect };
+        let aspect = if own_aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            own_aspect
+        };
         let info = vk::ImageViewCreateInfo::default()
             .image(handle)
             .view_type(view_type)
@@ -2134,7 +3333,9 @@ mod tests {
     fn a_recorded_dispatch_writes_title_memory_through_the_heap() {
         use victory_shader::emit::spirv::Api;
         use victory_shader::native::{ComputeIo, NativeProgram, RootParam, StageIo};
-        use victory_shader::{Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure};
+        use victory_shader::{
+            Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure,
+        };
 
         let Some(gpu) = Gpu::headless() else { return };
         let gpu: &'static Gpu = Box::leak(Box::new(gpu));
@@ -2149,12 +3350,28 @@ mod tests {
         }
         // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0; v_mov_b32 v1, 7;
         // v_lshlrev_b32 v3, 2, v0; buffer_store_dword v1, v3, s[8:11], 0 offen; s_endpgm
-        let words = [0xBE81_0380u32, 0xF408_0200, 0xFA00_0000, 0x7E02_0287, 0x3406_0082, 0xE070_1000, 0x8002_0103, 0xBF81_0000];
+        let words = [
+            0xBE81_0380u32,
+            0xF408_0200,
+            0xFA00_0000,
+            0x7E02_0287,
+            0x3406_0082,
+            0xE070_1000,
+            0x8002_0103,
+            0xBF81_0000,
+        ];
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: true,
             vgprs: 4,
-            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
             used: vec![UsedResource {
                 kind: ResourceType::Uav,
                 root: RootType::Table,
@@ -2165,7 +3382,10 @@ mod tests {
                 user_data: 0,
                 slot: 0,
             }],
-            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [64, 1, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2,
+                threads: [64, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
@@ -2178,22 +3398,43 @@ mod tests {
         container.extend(32u32.to_le_bytes());
         container.extend(0u32.to_le_bytes());
         let c = Container::parse(&container).unwrap();
-        let shader = std::sync::Arc::new(victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap());
+        let shader = std::sync::Arc::new(
+            victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap(),
+        );
         // SAFETY: a plain query.
-        let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+        let limits = unsafe {
+            gpu.instance
+                .get_physical_device_properties(gpu.physical_device)
+        }
+        .limits;
         let made = gpu
-            .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, crate::vk_heap::layouts(gpu))
+            .create_compute_from_host_shader(
+                &api,
+                &shader,
+                false,
+                limits.max_push_constants_size,
+                crate::vk_heap::layouts(gpu),
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         // View heap indices are clamped to the arrays' last (null) element.
         let views = crate::vk_heap::layouts(gpu).unwrap().views;
         assert_eq!(victory_shader::emit::view_heap_limit(), views - 1);
         let pipeline = 0x5eed_0001usize;
-        crate::vk_title::register(pipeline, crate::vk_title::Compute { pipeline: made, host: shader.clone(), hash: "test".into() });
+        crate::vk_title::register(
+            pipeline,
+            crate::vk_title::Compute {
+                pipeline: made,
+                host: shader.clone(),
+                hash: "test".into(),
+            },
+        );
 
         // The UAV: 64 words of title memory, raw, in slot 3 of a visible heap.
         let buffer = crate::resource::test_buffer(4096);
         let heap = crate::descriptor::test_visible_heap(16);
-        let heap_start = crate::descriptor::visible_heap(heap as usize).unwrap().start;
+        let heap_start = crate::descriptor::visible_heap(heap as usize)
+            .unwrap()
+            .start;
         let slot = heap_start + 3 * 32;
         // R32_TYPELESS, buffer, first 0, 64 elements, stride 0, no counter, raw.
         let desc: [u32; 10] = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
@@ -2202,14 +3443,20 @@ mod tests {
         exec.run(&[
             Cmd::Heaps(vec![heap as usize]),
             Cmd::Pipeline(pipeline),
-            Cmd::Table { compute: true, slot: 0, handle: slot },
+            Cmd::Table {
+                compute: true,
+                slot: 0,
+                handle: slot,
+            },
             Cmd::Dispatch { x: 1, y: 1, z: 1 },
         ])
         .unwrap();
         assert_eq!(exec.stats.dispatched, 1);
         let (data, _) = crate::resource::buffer_bytes(buffer).unwrap();
         // SAFETY: the buffer's first 64 words; the card is done (waited for).
-        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        let written: Vec<u32> = (0..64)
+            .map(|i| unsafe { (data as *const u32).add(i).read_volatile() })
+            .collect();
         assert_eq!(written, vec![7; 64]);
 
         // The descriptor copied as plain memory into slot 5 (no call says
@@ -2223,12 +3470,18 @@ mod tests {
         exec.run(&[
             Cmd::Heaps(vec![heap as usize]),
             Cmd::Pipeline(pipeline),
-            Cmd::Table { compute: true, slot: 0, handle: heap_start + 5 * 32 },
+            Cmd::Table {
+                compute: true,
+                slot: 0,
+                handle: heap_start + 5 * 32,
+            },
             Cmd::Dispatch { x: 1, y: 1, z: 1 },
         ])
         .unwrap();
         // SAFETY: as above.
-        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        let written: Vec<u32> = (0..64)
+            .map(|i| unsafe { (data as *const u32).add(i).read_volatile() })
+            .collect();
         assert_eq!(written, vec![7; 64]);
 
         // The same as an indirect dispatch (ExecuteIndirect): its arguments,
@@ -2243,18 +3496,33 @@ mod tests {
         exec.run(&[
             Cmd::Heaps(vec![heap as usize]),
             Cmd::Pipeline(pipeline),
-            Cmd::Table { compute: true, slot: 0, handle: heap_start + 5 * 32 },
-            Cmd::Indirect { kind: 2, address: args_at as u64, stride: 12, max: 1, count: None },
+            Cmd::Table {
+                compute: true,
+                slot: 0,
+                handle: heap_start + 5 * 32,
+            },
+            Cmd::Indirect {
+                kind: 2,
+                address: args_at as u64,
+                stride: 12,
+                max: 1,
+                count: None,
+            },
         ])
         .unwrap();
         // SAFETY: as above.
-        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        let written: Vec<u32> = (0..64)
+            .map(|i| unsafe { (data as *const u32).add(i).read_volatile() })
+            .collect();
         assert_eq!(written, vec![7; 64]);
 
         // Copied into slot 9, which no table points at: the sweep sees it.
         // SAFETY: both slots lie in the heap.
-        unsafe { std::ptr::copy_nonoverlapping(slot as *const u8, (heap_start + 9 * 32) as *mut u8, 32) };
-        let (mut memory, mut bindings) = (exec.memory.take().unwrap(), exec.bindings.take().unwrap());
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot as *const u8, (heap_start + 9 * 32) as *mut u8, 32)
+        };
+        let (mut memory, mut bindings) =
+            (exec.memory.take().unwrap(), exec.bindings.take().unwrap());
         let before = bindings.refreshed;
         bindings.sweep(SWEEP_SLOTS, &mut memory, &mut exec);
         assert_eq!(bindings.refreshed, before + 1);
@@ -2263,10 +3531,21 @@ mod tests {
     }
 
     /// The translated program of `stage` with `io` that only ends (`s_endpgm`).
-    fn empty_program(stage: victory_shader::HwStage, io: victory_shader::native::StageIo) -> std::sync::Arc<victory_shader::emit::HostShader> {
+    fn empty_program(
+        stage: victory_shader::HwStage,
+        io: victory_shader::native::StageIo,
+    ) -> std::sync::Arc<victory_shader::emit::HostShader> {
         use victory_shader::native::NativeProgram;
         use victory_shader::{Container, ir, resource, structure};
-        let native = NativeProgram { stage, wave64: false, vgprs: 1, layout: vec![], used: vec![], io, code: 0xBF81_0000u32.to_le_bytes().to_vec() };
+        let native = NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io,
+            code: 0xBF81_0000u32.to_le_bytes().to_vec(),
+        };
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -2299,11 +3578,33 @@ mod tests {
             eprintln!("no host import or heap sets; skipped");
             return;
         }
-        let vs = empty_program(HwStage::Vs, StageIo::Vs { inputs: vec![], outputs: vec![] });
-        let ps = empty_program(HwStage::Ps, StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] });
-        let state = crate::pipeline::GraphicsState { targets: vec![28], depth: [0; 14], ..Default::default() };
+        let vs = empty_program(
+            HwStage::Vs,
+            StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+            },
+        );
+        let ps = empty_program(
+            HwStage::Ps,
+            StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+        );
+        let state = crate::pipeline::GraphicsState {
+            targets: vec![28],
+            depth: [0; 14],
+            ..Default::default()
+        };
         // SAFETY: a plain query.
-        let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+        let limits = unsafe {
+            gpu.instance
+                .get_physical_device_properties(gpu.physical_device)
+        }
+        .limits;
         let made = crate::vk_title::make_graphics(
             gpu,
             &api,
@@ -2319,12 +3620,28 @@ mod tests {
 
         let texture = crate::resource::test_texture(4, 4, 28, vk_resource::FLAG_RENDER_TARGET);
         let mut slot = vec![0u8; 128];
-        crate::descriptor::create_rtv(std::ptr::null(), texture, std::ptr::null(), slot.as_mut_ptr() as u64);
+        crate::descriptor::create_rtv(
+            std::ptr::null(),
+            texture,
+            std::ptr::null(),
+            slot.as_mut_ptr() as u64,
+        );
         let handle = slot.as_ptr() as u64;
-        let draw = Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 };
+        let draw = Cmd::Draw {
+            vertices: 3,
+            instances: 1,
+            first: 0,
+            first_instance: 0,
+        };
         exec.run(&[
-            Cmd::ClearRtv { handle, color: [0.0, 0.0, 1.0, 1.0] },
-            Cmd::Targets { rtvs: vec![handle], dsv: 0 },
+            Cmd::ClearRtv {
+                handle,
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+            Cmd::Targets {
+                rtvs: vec![handle],
+                dsv: 0,
+            },
             Cmd::Pipeline(pipeline),
             Cmd::Viewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
             Cmd::Scissors(vec![[0, 0, 4, 4]]),
@@ -2353,22 +3670,50 @@ mod tests {
         let (data, desc) = crate::resource::texture_memory(texture).unwrap();
         let layout = crate::resource::texture_layout(&desc).unwrap();
         let plane = &layout.planes[0].layout;
-        let picture = |seed: u8| -> Vec<u8> { (0..64 * 64 * 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect() };
+        let picture = |seed: u8| -> Vec<u8> {
+            (0..64 * 64 * 4)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
+                .collect()
+        };
         let write = |linear: &[u8]| {
             // SAFETY: the texture's committed memory is its layout's size.
-            let tiled = unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), plane.size as usize) };
-            plane.tile(tiled, 0, 0, linear, 64 * 4, 64 * 64 * 4).unwrap();
+            let tiled =
+                unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), plane.size as usize) };
+            plane
+                .tile(tiled, 0, 0, linear, 64 * 4, 64 * 64 * 4)
+                .unwrap();
         };
         let read = |exec: &mut Exec| -> Vec<u8> {
             let image = exec.images.get(&(texture as usize)).unwrap();
-            let out = exec.allocator.create_buffer(64 * 64 * 4, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).unwrap();
+            let out = exec
+                .allocator
+                .create_buffer(
+                    64 * 64 * 4,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    Location::Readback,
+                )
+                .unwrap();
             let mut commands = gpu.create_command_context().unwrap();
             let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                .image_extent(vk::Extent3D { width: 64, height: 64, depth: 1 });
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                });
             // SAFETY: recording; the image is in GENERAL and done.
             unsafe {
-                gpu.device.cmd_copy_image_to_buffer(commands.buffer, image.handle(), vk::ImageLayout::GENERAL, out.buffer, &[region]);
+                gpu.device.cmd_copy_image_to_buffer(
+                    commands.buffer,
+                    image.handle(),
+                    vk::ImageLayout::GENERAL,
+                    out.buffer,
+                    &[region],
+                );
                 commands.end().unwrap();
             }
             gpu.submit_command_buffers(&[commands.buffer]).unwrap();
@@ -2404,7 +3749,11 @@ mod tests {
             eprintln!("no host import; skipped");
             return;
         }
-        let (a, b, c) = (crate::resource::test_buffer(1 << 16), crate::resource::test_buffer(1 << 16), crate::resource::test_buffer(1 << 16));
+        let (a, b, c) = (
+            crate::resource::test_buffer(1 << 16),
+            crate::resource::test_buffer(1 << 16),
+            crate::resource::test_buffer(1 << 16),
+        );
         let at = |r| crate::resource::buffer_bytes(r).unwrap().0 as u64;
         let picture: Vec<u8> = (0..8 * 256).map(|i| (i % 251) as u8).collect();
         // SAFETY: inside the 64 KiB buffer.
@@ -2413,9 +3762,21 @@ mod tests {
         // R8G8B8A8_UNORM, 8x8, rows of 256 bytes.
         let footprint = [28, 8, 8, 1, 256];
         exec.run(&[
-            Cmd::CopyMemory { dst: at(b), src: at(a), len: picture.len() as u64 },
+            Cmd::CopyMemory {
+                dst: at(b),
+                src: at(a),
+                len: picture.len() as u64,
+            },
             Cmd::Barrier,
-            Cmd::CopyFootprint { to_texture: true, texture: texture as usize, sub: 0, address: at(b), footprint, at: [4, 4, 0], area: None },
+            Cmd::CopyFootprint {
+                to_texture: true,
+                texture: texture as usize,
+                sub: 0,
+                address: at(b),
+                footprint,
+                at: [4, 4, 0],
+                area: None,
+            },
             Cmd::Barrier,
             Cmd::CopyFootprint {
                 to_texture: false,
@@ -2445,7 +3806,8 @@ mod tests {
         let Some(gpu) = Gpu::headless() else { return };
         let gpu: &'static Gpu = Box::leak(Box::new(gpu));
         let mut exec = Exec::new(gpu);
-        let texture = crate::resource::test_texture(16, 16, 28, vk_resource::FLAG_UNORDERED) as usize;
+        let texture =
+            crate::resource::test_texture(16, 16, 28, vk_resource::FLAG_UNORDERED) as usize;
         // Shader view, Texture2D, mip 0, all mips.
         let d2 = Shape::of(Some(&[28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0]), false).unwrap();
         assert_eq!(d2.dim, Some(Dim::D2));
@@ -2475,24 +3837,60 @@ mod tests {
         // R8G8B8A8_UNORM, a render target.
         let texture = crate::resource::test_texture(4, 4, 28, vk_resource::FLAG_RENDER_TARGET);
         let mut slot = vec![0u8; 128];
-        crate::descriptor::create_rtv(std::ptr::null(), texture, std::ptr::null(), slot.as_mut_ptr() as u64);
+        crate::descriptor::create_rtv(
+            std::ptr::null(),
+            texture,
+            std::ptr::null(),
+            slot.as_mut_ptr() as u64,
+        );
         let handle = slot.as_ptr() as u64;
-        assert_eq!(crate::descriptor::target_view(handle).map(|v| v.resource), Some(texture));
+        assert_eq!(
+            crate::descriptor::target_view(handle).map(|v| v.resource),
+            Some(texture)
+        );
 
-        exec.run(&[Cmd::ClearRtv { handle, color: [1.0, 0.0, 0.0, 1.0] }, Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }])
-            .unwrap();
+        exec.run(&[
+            Cmd::ClearRtv {
+                handle,
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            Cmd::Draw {
+                vertices: 3,
+                instances: 1,
+                first: 0,
+                first_instance: 0,
+            },
+        ])
+        .unwrap();
         assert_eq!((exec.stats.clears, exec.stats.not_run), (1, 1));
 
         // Read the image back.
         let image = exec.images.get(&(texture as usize)).unwrap();
-        let out = exec.allocator.create_buffer(64, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).unwrap();
+        let out = exec
+            .allocator
+            .create_buffer(64, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback)
+            .unwrap();
         let mut commands = gpu.create_command_context().unwrap();
         let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_extent(vk::Extent3D { width: 4, height: 4, depth: 1 });
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            });
         // SAFETY: recording; the image is in GENERAL and done (the run waited).
         unsafe {
-            gpu.device.cmd_copy_image_to_buffer(commands.buffer, image.handle(), vk::ImageLayout::GENERAL, out.buffer, &[region]);
+            gpu.device.cmd_copy_image_to_buffer(
+                commands.buffer,
+                image.handle(),
+                vk::ImageLayout::GENERAL,
+                out.buffer,
+                &[region],
+            );
             commands.end().unwrap();
         }
         gpu.submit_command_buffers(&[commands.buffer]).unwrap();
