@@ -105,6 +105,13 @@ impl Tally {
 fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
     // SAFETY: a plain query.
     let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+    let heap = match gpu.create_heap_layouts() {
+        Ok(heap) => heap,
+        Err(e) => {
+            tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
+            None
+        }
+    };
     let mut translated: HashMap<String, Result<Arc<HostShader>, String>> = HashMap::new();
     // Kept for the run: what the recording will bind.
     let mut made: Vec<VkCompute> = Vec::new();
@@ -125,14 +132,14 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
             match hosts.as_slice() {
                 [only] if matches!(only.stage, HwStage::Cs) => {
                     let compute = gpu
-                        .create_compute_from_host_shader(&api, only, false, limits.max_push_constants_size)
+                        .create_compute_from_host_shader(&api, only, false, limits.max_push_constants_size, heap.as_ref())
                         .map_err(|e| short(&format!("compute: {e}")))?;
                     made.push(compute);
                     Ok(true)
                 }
                 stages => {
                     for host in stages {
-                        convert(&api, host).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+                        convert(&api, host, heap.is_some()).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
                     }
                     Ok(false)
                 }
@@ -142,9 +149,10 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
     }
 }
 
-/// `host`'s SPIR-V, with its root user data as push constants and its root
-/// descriptors in set 0 (as a compute pipeline has them).
-fn convert(api: &Api, host: &HostShader) -> Result<Vec<u32>, String> {
+/// `host`'s SPIR-V, with its root user data as push constants, its root
+/// descriptors in set 0 (as a compute pipeline has them) and, with `heap`,
+/// its heap accesses in the heaps' sets.
+fn convert(api: &Api, host: &HostShader, heap: bool) -> Result<Vec<u32>, String> {
     let input = HostRootInput {
         user_data_dwords: host.user_data_dwords(),
         root_cbvs: &host.root_cbvs,
@@ -153,23 +161,27 @@ fn convert(api: &Api, host: &HostShader) -> Result<Vec<u32>, String> {
     };
     let (params, bindings) = vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
     let plan = vk_root::plan(&params).map_err(|e| e.to_string())?;
-    let map = binding_map(&vk_root::map_bindings(&plan, &bindings));
+    let map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.then_some(crate::vk_heap::HEAP));
     spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| e.to_string())
 }
 
-/// A reason short enough to tally: numbers and addresses vary between
-/// shaders that fail the same way, so they are left out.
+/// A reason short enough to tally: numbers vary between shaders that fail
+/// the same way, so they are left out, but for the register space, the
+/// resource kind and the converter's result, which say why.
 fn short(why: &str) -> String {
-    let mut out = String::with_capacity(why.len().min(120));
-    let mut last_digit = false;
-    for c in why.chars().take(160) {
-        if c.is_ascii_digit() {
-            if !last_digit {
+    let mut out = String::with_capacity(why.len().min(200));
+    let mut digits = false;
+    for c in why.chars().take(240) {
+        if c.is_ascii_digit() || (c == '-' && out.ends_with("result ")) {
+            let kept = ["space ", "kind ", "result ", "result -"].iter().any(|k| out.ends_with(k));
+            if kept || (digits && !out.ends_with('#')) {
+                out.push(c);
+            } else if !digits {
                 out.push('#');
             }
-            last_digit = true;
+            digits = true;
         } else {
-            last_digit = false;
+            digits = false;
             out.push(c);
         }
     }
@@ -182,7 +194,8 @@ mod tests {
 
     #[test]
     fn reasons_are_tallied_without_their_numbers() {
-        assert_eq!(short("register 12 in space 3"), "register # in space #");
+        assert_eq!(short("register 12 in space 3"), "register # in space 3");
+        assert_eq!(short("(result -3): no binding for SRV t17 space 4 (kind 2)"), "(result -3): no binding for SRV t# space 4 (kind 2)");
         let mut t = Tally::default();
         t.note(Ok(true));
         t.note(Ok(false));

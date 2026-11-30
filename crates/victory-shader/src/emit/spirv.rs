@@ -45,8 +45,8 @@ pub enum SpirvError {
     Parse(i32),
     #[error("dxil-spirv could not create a converter (result {0})")]
     Create(i32),
-    #[error("dxil-spirv could not convert the shader (result {0})")]
-    Convert(i32),
+    #[error("dxil-spirv could not convert the shader (result {0}): {1}")]
+    Convert(i32, String),
     #[error("dxil-spirv gave no SPIR-V (result {0})")]
     NoOutput(i32),
     #[error("dxil-spirv output is not a SPIR-V module: {0}")]
@@ -92,6 +92,60 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BindingMap {
     pub entries: Vec<Entry>,
+    /// Where reads and writes through the descriptor heaps go (SM 6.6
+    /// `ResourceDescriptorHeap[i]` / `SamplerDescriptorHeap[i]`, which the
+    /// converter reports as space and register `u32::MAX`); `None` refuses
+    /// them.
+    pub heap: Option<Heap>,
+    /// Words of root constants the push-constant block holds (what
+    /// [`Target::Push`] entries are offsets into).
+    pub root_constant_words: u32,
+}
+
+/// The descriptor sets the heaps are: the view heap as one array per
+/// descriptor type ([`HeapSlot`], the binding numbers of `resources`), the
+/// sampler heap as one array of samplers (binding 0 of `samplers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heap {
+    pub resources: u32,
+    pub samplers: u32,
+}
+
+/// The bindings of the view heap's set, one array per Vulkan descriptor type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapSlot {
+    SampledImage = 0,
+    StorageImage = 1,
+    StorageBuffer = 2,
+    UniformTexelBuffer = 3,
+    StorageTexelBuffer = 4,
+    UniformBuffer = 5,
+}
+
+impl HeapSlot {
+    pub const ALL: [HeapSlot; 6] = [
+        HeapSlot::SampledImage,
+        HeapSlot::StorageImage,
+        HeapSlot::StorageBuffer,
+        HeapSlot::UniformTexelBuffer,
+        HeapSlot::StorageTexelBuffer,
+        HeapSlot::UniformBuffer,
+    ];
+
+    /// The slot a heap access of `class` and converter resource kind
+    /// (`dxil_spv_resource_kind`) goes to; `None` for kinds not supported
+    /// (acceleration structures, sampler feedback).
+    pub fn of(class: Class, kind: u32) -> Option<HeapSlot> {
+        Some(match (class, kind) {
+            (Class::Cbv, _) => HeapSlot::UniformBuffer,
+            (Class::Srv | Class::Uav, KIND_RAW_BUFFER | KIND_STRUCTURED_BUFFER) => HeapSlot::StorageBuffer,
+            (Class::Srv, KIND_TYPED_BUFFER) => HeapSlot::UniformTexelBuffer,
+            (Class::Uav, KIND_TYPED_BUFFER) => HeapSlot::StorageTexelBuffer,
+            (Class::Srv, 1..=9) => HeapSlot::SampledImage,
+            (Class::Uav, 1..=9) => HeapSlot::StorageImage,
+            _ => return None,
+        })
+    }
 }
 
 impl BindingMap {
@@ -203,6 +257,31 @@ fn descriptor_type_for(kind: u32) -> u32 {
     }
 }
 
+/// A heap access of `class` and `d3d.kind` placed in `map`'s heap sets, or
+/// `None` if this is not a heap access or there is no place for it.
+fn heap_binding(map: &BindingMap, class: Class, d3d: &D3dBinding) -> Option<VulkanBinding> {
+    if d3d.register_space != u32::MAX {
+        return None;
+    }
+    let heap = map.heap?;
+    let (set, binding, descriptor_type) = match class {
+        Class::Sampler => (heap.samplers, 0, DESC_IDENTITY),
+        _ => {
+            let slot = HeapSlot::of(class, d3d.kind)?;
+            let descriptor_type = match slot {
+                HeapSlot::StorageBuffer => DESC_SSBO,
+                HeapSlot::UniformTexelBuffer | HeapSlot::StorageTexelBuffer => DESC_TEXEL_BUFFER,
+                HeapSlot::UniformBuffer => DESC_UBO,
+                HeapSlot::SampledImage | HeapSlot::StorageImage => DESC_IDENTITY,
+            };
+            (heap.resources, slot as u32, descriptor_type)
+        }
+    };
+    let mut b = vulkan_binding(set, binding, descriptor_type);
+    b.use_heap = 1;
+    Some(b)
+}
+
 fn vulkan_binding(set: u32, binding: u32, descriptor_type: u32) -> VulkanBinding {
     VulkanBinding {
         set,
@@ -212,6 +291,59 @@ fn vulkan_binding(set: u32, binding: u32, descriptor_type: u32) -> VulkanBinding
         use_heap: 0,
         _pad: [0; 3],
         descriptor_type,
+    }
+}
+
+std::thread_local! {
+    /// What the conversion running on this thread refused or logged, for
+    /// its error ([`why`]).
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note(what: String) {
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.len() < 8 && !n.contains(&what) {
+            n.push(what);
+        }
+    });
+}
+
+/// A binding a remapper had no place for, as a note.
+fn refused(class: &str, letter: char, d3d: &D3dBinding) {
+    let range = match d3d.range_size {
+        u32::MAX => "unbounded".to_owned(),
+        1 => String::new(),
+        n => format!(" x{n}"),
+    };
+    note(format!(
+        "no binding for {class} {letter}{} space {}{range} (kind {})",
+        d3d.register_index, d3d.register_space, d3d.kind
+    ));
+}
+
+/// Why a conversion failed: its result's name and what was noted.
+fn why(result: i32) -> String {
+    let name = match result {
+        -1 => "out of memory",
+        -2 => "generic error",
+        -3 => "unsupported feature",
+        -4 => "parser error",
+        -5 => "failed validation",
+        -6 => "invalid argument",
+        -7 => "no data",
+        _ => "unknown result",
+    };
+    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    if notes.is_empty() { name.to_owned() } else { format!("{name}; {}", notes.join("; ")) }
+}
+
+unsafe extern "C" fn log_note(_: *mut c_void, level: i32, message: *const c_char) {
+    // Warnings and errors (debug is 0).
+    if level >= 1 && !message.is_null() {
+        // SAFETY: the library passes a NUL-terminated message.
+        let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+        note(text.trim().to_owned());
     }
 }
 
@@ -230,6 +362,10 @@ unsafe extern "C" fn srv_remap(
     out: *mut SrvVulkanBinding,
 ) -> u8 {
     let (map, d3d) = unsafe { (map_of(user), &*d3d) };
+    if let Some(b) = heap_binding(map, Class::Srv, d3d) {
+        unsafe { (*out).buffer = b };
+        return 1;
+    }
     match map.find(Class::Srv, d3d.register_space, d3d.register_index) {
         Some(Target::Descriptor { set, binding }) => {
             unsafe {
@@ -237,7 +373,10 @@ unsafe extern "C" fn srv_remap(
             }
             1
         }
-        _ => 0,
+        _ => {
+            refused("SRV", 't', d3d);
+            0
+        }
     }
 }
 
@@ -247,12 +386,19 @@ unsafe extern "C" fn sampler_remap(
     out: *mut VulkanBinding,
 ) -> u8 {
     let (map, d3d) = unsafe { (map_of(user), &*d3d) };
+    if let Some(b) = heap_binding(map, Class::Sampler, d3d) {
+        unsafe { *out = b };
+        return 1;
+    }
     match map.find(Class::Sampler, d3d.register_space, d3d.register_index) {
         Some(Target::Descriptor { set, binding }) => {
             unsafe { *out = vulkan_binding(set, binding, DESC_IDENTITY) };
             1
         }
-        _ => 0,
+        _ => {
+            refused("sampler", 's', d3d);
+            0
+        }
     }
 }
 
@@ -263,9 +409,14 @@ unsafe extern "C" fn uav_remap(
 ) -> u8 {
     let (map, d3d) = unsafe { (map_of(user), &*d3d) };
     if d3d.has_counter != 0 {
+        refused("UAV with a counter", 'u', &d3d.d3d);
         return 0;
     }
     let d3d = &d3d.d3d;
+    if let Some(b) = heap_binding(map, Class::Uav, d3d) {
+        unsafe { (*out).buffer = b };
+        return 1;
+    }
     match map.find(Class::Uav, d3d.register_space, d3d.register_index) {
         Some(Target::Descriptor { set, binding }) => {
             unsafe {
@@ -273,7 +424,10 @@ unsafe extern "C" fn uav_remap(
             }
             1
         }
-        _ => 0,
+        _ => {
+            refused("UAV", 'u', d3d);
+            0
+        }
     }
 }
 
@@ -283,6 +437,13 @@ unsafe extern "C" fn cbv_remap(
     out: *mut CbvVulkanBinding,
 ) -> u8 {
     let (map, d3d) = unsafe { (map_of(user), &*d3d) };
+    if let Some(b) = heap_binding(map, Class::Cbv, d3d) {
+        unsafe {
+            (*out).push_constant = 0;
+            (*out).target.uniform = b;
+        }
+        return 1;
+    }
     match map.find(Class::Cbv, d3d.register_space, d3d.register_index) {
         Some(Target::Descriptor { set, binding }) => {
             unsafe {
@@ -298,7 +459,10 @@ unsafe extern "C" fn cbv_remap(
             }
             1
         }
-        None => 0,
+        None => {
+            refused("CBV", 'b', d3d);
+            0
+        }
     }
 }
 
@@ -321,6 +485,9 @@ type Run = unsafe extern "C" fn(*mut c_void) -> i32;
 type GetSpirv = unsafe extern "C" fn(*mut c_void, *mut CompiledSpirv) -> i32;
 type GetVersion = unsafe extern "C" fn(*mut u32, *mut u32, *mut u32);
 type EndThread = unsafe extern "C" fn();
+type LogCb = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
+type SetLog = unsafe extern "C" fn(Option<LogCb>, *mut c_void);
+type SetWords = unsafe extern "C" fn(*mut c_void, u32);
 
 /// The entry points of the library that [`convert`] uses.
 #[derive(Clone, Copy)]
@@ -337,6 +504,8 @@ pub struct Api {
     set_sampler_remapper: SetSamplerRemapper,
     set_uav_remapper: SetUavRemapper,
     set_cbv_remapper: SetCbvRemapper,
+    set_log: SetLog,
+    set_root_constant_words: SetWords,
 }
 
 impl Api {
@@ -389,6 +558,8 @@ impl Api {
             set_sampler_remapper: symbol!("dxil_spv_converter_set_sampler_remapper"),
             set_uav_remapper: symbol!("dxil_spv_converter_set_uav_remapper"),
             set_cbv_remapper: symbol!("dxil_spv_converter_set_cbv_remapper"),
+            set_log: symbol!("dxil_spv_set_thread_log_callback"),
+            set_root_constant_words: symbol!("dxil_spv_converter_set_root_constant_word_count"),
         })
     }
 
@@ -448,6 +619,8 @@ impl Api {
             set_sampler_remapper: symbol!("dxil_spv_converter_set_sampler_remapper"),
             set_uav_remapper: symbol!("dxil_spv_converter_set_uav_remapper"),
             set_cbv_remapper: symbol!("dxil_spv_converter_set_cbv_remapper"),
+            set_log: symbol!("dxil_spv_set_thread_log_callback"),
+            set_root_constant_words: symbol!("dxil_spv_converter_set_root_constant_word_count"),
         })
     }
 }
@@ -498,7 +671,9 @@ pub fn convert(
     // SAFETY: the pointers are valid for the calls; the library copies
     // what it keeps of `dxil` or is done with it before `convert` returns
     // (the blob is freed here).
+    NOTES.with(|n| n.borrow_mut().clear());
     unsafe {
+        (api.set_log)(Some(log_note), std::ptr::null_mut());
         let r = (api.parse_blob)(dxil.as_ptr().cast(), dxil.len(), &mut h.blob);
         if r != 0 || h.blob.is_null() {
             h.blob = std::ptr::null_mut();
@@ -513,6 +688,9 @@ pub fn convert(
             (api.set_entry_point)(h.converter, name.as_ptr());
         }
         if let Some(map) = map {
+            if map.root_constant_words > 0 {
+                (api.set_root_constant_words)(h.converter, map.root_constant_words);
+            }
             let user = std::ptr::from_ref(map).cast_mut().cast::<c_void>();
             (api.set_srv_remapper)(h.converter, srv_remap, user);
             (api.set_sampler_remapper)(h.converter, sampler_remap, user);
@@ -521,7 +699,7 @@ pub fn convert(
         }
         let r = (api.run)(h.converter);
         if r != 0 {
-            return Err(SpirvError::Convert(r));
+            return Err(SpirvError::Convert(r, why(r)));
         }
         let mut out = CompiledSpirv {
             data: std::ptr::null(),
@@ -621,6 +799,8 @@ mod tests {
         0
     }
     unsafe extern "C" fn end() {}
+    unsafe extern "C" fn set_log(_: Option<LogCb>, _: *mut c_void) {}
+    unsafe extern "C" fn set_words(_: *mut c_void, _: u32) {}
 
     static REMAPPERS_SET: AtomicU32 = AtomicU32::new(0);
     unsafe extern "C" fn set_srv(_: *mut c_void, _: SrvRemapCb, _: *mut c_void) {
@@ -650,6 +830,8 @@ mod tests {
             set_sampler_remapper: set_sampler,
             set_uav_remapper: set_uav,
             set_cbv_remapper: set_cbv,
+            set_log,
+            set_root_constant_words: set_words,
         }
     }
 
@@ -669,7 +851,7 @@ mod tests {
         for (stage, want) in [
             (1, SpirvError::Parse(-2)),
             (2, SpirvError::Create(-2)),
-            (3, SpirvError::Convert(-2)),
+            (3, SpirvError::Convert(-2, "generic error".into())),
             (4, SpirvError::NoOutput(-2)),
         ] {
             FAIL_AT.store(stage, SeqCst);
@@ -747,6 +929,8 @@ mod tests {
                     target: Target::Descriptor { set: 0, binding: 3 },
                 },
             ],
+            heap: None,
+            root_constant_words: 0,
         }
     }
 

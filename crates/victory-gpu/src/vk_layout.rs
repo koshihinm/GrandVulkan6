@@ -21,6 +21,7 @@ use std::fmt;
 use ash::{Device, vk};
 
 use crate::vk_gpu::Gpu;
+use crate::vk_heap::HeapLayouts;
 use crate::vk_root::{Binding, Plan, RangeKind, mask_stages};
 
 /// The most descriptors a variable-count (unbounded) binding is created
@@ -36,6 +37,8 @@ pub enum LayoutError {
         size: u32,
         max: u32,
     },
+    /// The plan has this many sets, more than fit below the heaps' sets.
+    SetsBelowHeap(usize),
 }
 
 impl fmt::Display for LayoutError {
@@ -45,6 +48,7 @@ impl fmt::Display for LayoutError {
             Self::PushTooLarge { size, max } => {
                 write!(f, "root constants need {size} bytes, device allows {max}")
             }
+            Self::SetsBelowHeap(n) => write!(f, "{n} descriptor sets below the heaps' (at most 1)"),
         }
     }
 }
@@ -101,6 +105,9 @@ impl Gpu {
     ///   created with ([`DEFAULT_MAX_UNBOUNDED`]); it must not be over the
     ///   device's update-after-bind limit for the type.
     /// * `max_push_constants` is the device's `maxPushConstantsSize`.
+    /// * `heap`: the descriptor heaps' layouts, put after the plan's set 0
+    ///   (`vk_heap::RESOURCE_SET`, `vk_heap::SAMPLER_SET`); the plan then has
+    ///   at most that one set.
     pub fn create_layout_from_plan(
         &self,
         plan: &Plan,
@@ -108,7 +115,11 @@ impl Gpu {
         mesh_shaders: bool,
         max_unbounded: u32,
         max_push_constants: u32,
+        heap: Option<&HeapLayouts>,
     ) -> Result<PlanLayout, LayoutError> {
+        if heap.is_some() && plan.sets.len() > crate::vk_heap::RESOURCE_SET as usize {
+            return Err(LayoutError::SetsBelowHeap(plan.sets.len()));
+        }
         if let Some(range) = plan.push {
             let end = range.offset + range.size;
             if end > max_push_constants {
@@ -181,8 +192,15 @@ impl Gpu {
             })
             .into_iter()
             .collect();
+        let mut sets = made.set_layouts.clone();
+        if let Some(heap) = heap {
+            if sets.is_empty() {
+                sets.push(heap.empty);
+            }
+            sets.extend([heap.resources, heap.samplers]);
+        }
         let info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&made.set_layouts)
+            .set_layouts(&sets)
             .push_constant_ranges(&push);
         // SAFETY: `info` and what it points to outlive the call.
         made.pipeline_layout = unsafe { self.device.create_pipeline_layout(&info, None)? };

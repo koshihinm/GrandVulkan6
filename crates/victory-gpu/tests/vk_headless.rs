@@ -203,6 +203,7 @@ fn compute_dispatch_through_the_layout_code() {
             false,
             DEFAULT_MAX_UNBOUNDED,
             limits.max_push_constants_size,
+            None,
         )
         .unwrap();
     assert_eq!(layout.set_layouts.len(), 1);
@@ -644,7 +645,7 @@ fn a_console_compute_program_runs_through_dxil_spirv() {
     // SAFETY: a plain query.
     let limits = unsafe { host.instance.get_physical_device_properties(host.physical_device) }.limits;
     let compute = host
-        .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size)
+        .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, None)
         .unwrap_or_else(|e| panic!("{e}"));
     let mut commands = host.create_command_context().unwrap();
     // SAFETY: recording since creation; the pipeline lives past the wait.
@@ -653,4 +654,71 @@ fn a_console_compute_program_runs_through_dxil_spirv() {
         commands.end().unwrap();
     }
     host.submit_command_buffers(&[commands.buffer]).unwrap();
+}
+
+/// A console compute program that stores through a descriptor table (as the
+/// title's do): the translator reaches the table's UAV through the view
+/// heap, which `dxil-spirv` takes only with the heaps' sets in the map, and
+/// the Vulkan pipeline is made with the heaps' layouts.
+#[test]
+fn a_table_store_becomes_a_pipeline_over_the_heap() {
+    use victory_shader::emit::spirv::{self, Api};
+    use victory_shader::native::{ComputeIo, NativeProgram, RootParam, StageIo};
+    use victory_shader::{Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure};
+
+    let Some(host) = headless() else {
+        eprintln!("no Vulkan device; skipped");
+        return;
+    };
+    let Ok(api) = Api::load() else {
+        eprintln!("no dxil-spirv; skipped");
+        return;
+    };
+    // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0; v_lshlrev_b32 v3, 2, v0;
+    // buffer_store_dword v1, v3, s[8:11], 0 offen; s_endpgm
+    let words = [0xBE81_0380u32, 0xF408_0200, 0xFA00_0000, 0x3406_0082, 0xE070_1000, 0x8002_0103, 0xBF81_0000];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 4,
+        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut container = b"DXBC".to_vec();
+    container.extend([0u8; 16]);
+    container.extend(1u32.to_le_bytes());
+    container.extend(32u32.to_le_bytes());
+    container.extend(0u32.to_le_bytes());
+    let c = Container::parse(&container).unwrap();
+    let shader = victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
+
+    // Without the heaps' sets the converter refuses the heap access.
+    let refused = spirv::convert(&api, &shader.dxil, None, Some(&spirv::BindingMap::default())).unwrap_err();
+    assert!(refused.to_string().contains("space 4294967295"), "{refused}");
+
+    let Some(heap) = host.create_heap_layouts().unwrap() else {
+        eprintln!("no descriptor indexing; skipped");
+        return;
+    };
+    // SAFETY: a plain query.
+    let limits = unsafe { host.instance.get_physical_device_properties(host.physical_device) }.limits;
+    let compute = host
+        .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, Some(&heap))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(compute.pipeline != vk::Pipeline::null());
 }

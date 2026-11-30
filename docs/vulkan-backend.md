@@ -19,7 +19,9 @@ The log says:
 - `Vulkan pipelines (of those the title bound)`: as the title binds pipelines, how
   many became Vulkan compute pipelines (`compute_made`), how many graphics
   pipelines had every stage converted to SPIR-V (`graphics_converted`), how many
-  failed, and the commonest reasons. This is the measure of how far the Vulkan path
+  failed, and the commonest reasons, with what the converter refused or logged
+(`no binding for SRV t# space 4294967295` is a heap access: space and register
+`u32::MAX`). This is the measure of how far the Vulkan path
   reaches into the title.
 
 ## dxil-spirv
@@ -53,6 +55,7 @@ to `dxil-spirv-c-shared.dll`, or name it in `VICTORY_DXIL_SPIRV`.
 | `victory-gpu/src/vk_graphics.rs` | graphics pipelines with dynamic rendering |
 | `victory-gpu/src/vk_memory.rs` | device memory in 64 MiB blocks with a free list, buffers and images, mapped upload and read-back buffers, staged uploads |
 | `victory-gpu/src/vk_resource.rs` | D3D12 formats, resource descriptions and states as Vulkan ones |
+| `victory-gpu/src/vk_heap.rs` | the title's view and sampler heaps as update-after-bind sets (one array per descriptor type), at sets 1 and 2 of every pipeline layout; the converter maps heap accesses there |
 | `victory-gpu/src/vk_title.rs` | the title's pipelines, at their first bind, translated, converted and made on a worker thread; the tally in the log |
 
 ## Tests
@@ -60,8 +63,10 @@ to `dxil-spirv-c-shared.dll`, or name it in `VICTORY_DXIL_SPIRV`.
 `crates/victory-gpu/tests/vk_headless.rs` runs on a real device with no window (a
 software one works: Mesa's lavapipe). It checks the allocator (staged upload, read
 back, 500 small buffers), a compute dispatch through the layout code, a triangle
-drawn with dynamic rendering and read back, and a console compute program taken
-through the whole chain: our translator, `dxil-spirv`, a Vulkan pipeline, a dispatch.
+drawn with dynamic rendering and read back, a console compute program taken
+through the whole chain (our translator, `dxil-spirv`, a Vulkan pipeline, a
+dispatch), and one that stores through a descriptor table, made into a pipeline
+over the heap sets.
 Without a device, or without `dxil-spirv` for the last one, they print why and pass.
 
 ```sh
@@ -72,9 +77,9 @@ VICTORY_DXIL_SPIRV=/path/to/libdxil-spirv-c-shared.so cargo test -p victory-gpu 
 
 In order (`docs/vulkan-descriptor-design.md` has the detail of 1 to 3):
 
-1. The view and sampler heaps as update-after-bind descriptor sets, and the
-   converter given the heap map: most of the title's shaders read the heaps, and
-   until then they fail with a missing binding.
+1. Writing the title's descriptors into the heap sets (`vk_heap` has the
+   layouts; the converter already maps heap accesses there): its RDNA image and
+   buffer descriptors decoded into views of host resources, which needs 2.
 2. Title memory on the card: buffers that are the title's memory
    (`VK_EXT_external_memory_host`), and textures uploaded from it.
 3. Immutable samplers; stage IO between vertex and pixel stages; graphics

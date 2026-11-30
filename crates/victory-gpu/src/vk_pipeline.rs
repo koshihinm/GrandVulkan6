@@ -32,11 +32,13 @@ use victory_shader::emit::spirv::{self, SpirvError};
 use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
 use crate::vk_gpu::Gpu;
+use crate::vk_heap::HeapLayouts;
 use crate::vk_layout::{DEFAULT_MAX_UNBOUNDED, LayoutError, PlanLayout};
 use crate::vk_root::{self, HostRootInput, Mapped, Place, Plan, PlanError, RangeKind, Visibility};
 
-/// The binding map `dxil-spirv` takes, from the places `vk_root` chose.
-pub fn binding_map(mapped: &[Mapped]) -> spirv::BindingMap {
+/// The binding map `dxil-spirv` takes, from the places `vk_root` chose, with
+/// heap accesses going to `heap` (`vk_heap`).
+pub fn binding_map(plan: &Plan, mapped: &[Mapped], heap: Option<spirv::Heap>) -> spirv::BindingMap {
     spirv::BindingMap {
         entries: mapped
             .iter()
@@ -57,6 +59,8 @@ pub fn binding_map(mapped: &[Mapped]) -> spirv::BindingMap {
                 },
             })
             .collect(),
+        heap,
+        root_constant_words: plan.push.map_or(0, |r| r.size / 4),
     }
 }
 
@@ -125,14 +129,17 @@ impl Drop for VkCompute {
 impl Gpu {
     /// Makes a compute pipeline from a translated compute shader.
     ///
-    /// `mesh_shaders` and `max_push_constants` are as for
-    /// [`Gpu::create_layout_from_plan`].
+    /// `mesh_shaders`, `max_push_constants` and `heap` are as for
+    /// [`Gpu::create_layout_from_plan`]; with `heap` the shader's heap
+    /// accesses go to the heaps' sets (`vk_heap`), without it they are
+    /// refused.
     pub fn create_compute_from_host_shader(
         &self,
         api: &spirv::Api,
         host: &HostShader,
         mesh_shaders: bool,
         max_push_constants: u32,
+        heap: Option<&HeapLayouts>,
     ) -> Result<VkCompute, ComputeError> {
         if !matches!(host.stage, HwStage::Cs) {
             return Err(ComputeError::NotCompute);
@@ -146,7 +153,7 @@ impl Gpu {
         let (params, bindings) =
             vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
         let plan = vk_root::plan(&params)?;
-        let map = binding_map(&vk_root::map_bindings(&plan, &bindings));
+        let map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.map(|_| crate::vk_heap::HEAP));
 
         let words = spirv::convert(api, &host.dxil, None, Some(&map))?;
         let module = self.create_shader_module(&words)?;
@@ -162,6 +169,7 @@ impl Gpu {
             mesh_shaders,
             DEFAULT_MAX_UNBOUNDED,
             max_push_constants,
+            heap,
         )?;
 
         let stage = vk::PipelineShaderStageCreateInfo::default()
