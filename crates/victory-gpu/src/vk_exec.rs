@@ -780,12 +780,35 @@ impl Exec {
         self.memory = Some(memory);
         self.bindings = Some(bindings);
         self.stats.drawn += 1;
+        // What the draw read, for the log: the root views not found, the
+        // vertex buffers (slot, title address, whether imported) and the
+        // first 32 bytes of the first one, the first user data dwords.
+        let missing = LAST_MISSING.with(|l| l.borrow().clone());
+        let buffers: Vec<String> = g
+            .vertex_bindings
+            .iter()
+            .map(|b| match st.vertex_buffers.get(&b.binding) {
+                Some(&(address, size, stride)) => {
+                    let found = vertex.iter().any(|v| v.0 == b.binding && v.1 != vk::Buffer::null());
+                    format!("slot {} at {address:#x} ({size} bytes, stride {stride}) imported {found}", b.binding)
+                }
+                None => format!("slot {} unset", b.binding),
+            })
+            .collect();
+        let first_bytes = g
+            .vertex_bindings
+            .iter()
+            .find_map(|b| st.vertex_buffers.get(&b.binding))
+            .map(|&(address, _, _)| {
+                let mut bytes = [0u8; 32];
+                crate::memory::read_into(address as *const u8, &mut bytes).then_some(bytes)
+            });
         let said = format!(
-            "{} {call:?} viewports {:?} scissors {:?} vertex buffers {} area {width}x{height}",
+            "{} {call:?} viewports {:?} scissors {:?} area {width}x{height}; vertex buffers {buffers:?} first bytes {first_bytes:?}; root views missing {missing:x?}; user data {:x?}",
             g.hash,
             st.viewports,
             st.scissors,
-            vertex.len()
+            &push[..push.len().min(24)]
         );
         for &h in &st.rtvs {
             if let Some(i) = crate::descriptor::target_view(h).and_then(|t| self.images.get_mut(&(t.resource as usize))) {
@@ -1532,6 +1555,12 @@ fn biased_slots(host: &victory_shader::emit::HostShader) -> Vec<u8> {
     host.user_data.iter().filter(|u| u.root == victory_shader::RootType::Other(USER_VIEW_BIAS)).map(|u| u.slot).collect()
 }
 
+std::thread_local! {
+    /// The root views the last [`root_set`] could not find in title memory:
+    /// root parameter and address (for the log).
+    static LAST_MISSING: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Set 0 of a pipeline of `plan` (`layout`): the root views `input` names,
 /// over imported title memory, from `roots`; `None` if the pool is full.
 #[allow(clippy::too_many_arguments)]
@@ -1547,6 +1576,7 @@ fn root_set(
     bindings: &Bindings,
 ) -> Option<vk::DescriptorSet> {
     let device = &gpu.device;
+    LAST_MISSING.with(|l| l.borrow_mut().clear());
     let layouts = [layout];
     // SAFETY: the pool is ours; reset after the submission.
     let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)) }.ok()?[0];
@@ -1589,8 +1619,11 @@ fn root_set(
                 once_misaligned(address, uniform);
                 if gpu.null_descriptors { null } else { continue }
             }
-            None if gpu.null_descriptors => null,
-            None => continue,
+            None => {
+                // Not title memory (or no address): the view reads zeros.
+                LAST_MISSING.with(|l| l.borrow_mut().push((m.register, address)));
+                if gpu.null_descriptors { null } else { continue }
+            }
         };
         infos.push((binding, uniform, info));
     }

@@ -292,7 +292,8 @@ impl Gpu {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(vertex.0)
             .vertex_attribute_descriptions(vertex.1);
-        let topology = match state.topology {
+        // (The console sets bits above the type: 19 is triangles.)
+        let topology = match state.topology & 0xF {
             1 => vk::PrimitiveTopology::POINT_LIST,
             2 => vk::PrimitiveTopology::LINE_LIST,
             4 => vk::PrimitiveTopology::PATCH_LIST,
