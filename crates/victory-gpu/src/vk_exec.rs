@@ -803,8 +803,30 @@ impl Exec {
                 let mut bytes = [0u8; 32];
                 crate::memory::read_into(address as *const u8, &mut bytes).then_some(bytes)
             });
+        // Where each stage's user data dwords come from (dword: root
+        // parameter, kind, dword in it), and what the list set for each
+        // root parameter (constants, table, address).
+        let sources: Vec<String> = g
+            .stages
+            .iter()
+            .map(|stage| {
+                let mut uses: Vec<String> = stage
+                    .host
+                    .user_data
+                    .iter()
+                    .map(|u| format!("{}<-p{}:{:?}[{}]", stage.push_offset + u.index, u.slot, u.root, u.dword))
+                    .collect();
+                uses.sort();
+                format!("{:?}: {}", stage.host.stage, uses.join(" "))
+            })
+            .collect();
+        let mut set: Vec<String> = roots
+            .iter()
+            .map(|(slot, r)| format!("p{slot}: constants {:x?} table {:#x} address {:#x}", &r.constants[..r.constants.len().min(8)], r.table, r.address))
+            .collect();
+        set.sort();
         let said = format!(
-            "{} {call:?} viewports {:?} scissors {:?} area {width}x{height}; vertex buffers {buffers:?} first bytes {first_bytes:?}; root views missing {missing:x?}; user data {:x?}",
+            "{} {call:?} viewports {:?} scissors {:?} area {width}x{height}; vertex buffers {buffers:?} first bytes {first_bytes:?}; root views missing {missing:x?}; user data {:x?}; sources {sources:?}; roots set {set:?}",
             g.hash,
             st.viewports,
             st.scissors,
