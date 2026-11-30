@@ -26,6 +26,7 @@ use crate::descriptor::{View, VisibleHeap};
 use crate::vk_gpu::Gpu;
 use crate::vk_heap::HeapLayouts;
 use crate::vk_import::TitleMemory;
+use crate::vk_memory::{Allocator, Location, VkBuffer};
 
 /// Slots written per `vkUpdateDescriptorSets` call.
 const BATCH: usize = 4096;
@@ -56,10 +57,13 @@ pub(crate) struct Bindings {
     pub(crate) encoded: u64,
     /// Which sets (`true`: samplers) had their elements past the heap filled.
     filled: Vec<bool>,
+    /// The view heap's strides and format kinds
+    /// (`victory_shader::emit::SLOT_STRIDES`), dword `i` for slot `i`.
+    strides: Option<VkBuffer>,
 }
 
 impl Bindings {
-    pub(crate) fn new(gpu: &'static Gpu, layouts: &HeapLayouts) -> Result<Bindings, vk::Result> {
+    pub(crate) fn new(gpu: &'static Gpu, layouts: &HeapLayouts, allocator: &std::sync::Arc<Allocator>) -> Result<Bindings, vk::Result> {
         let device = &gpu.device;
         let mut sizes: Vec<vk::DescriptorPoolSize> = HeapSlot::ALL
             .iter()
@@ -90,6 +94,14 @@ impl Bindings {
             .max_lod(vk::LOD_CLAMP_NONE);
         // SAFETY: plain creation.
         let default_sampler = unsafe { device.create_sampler(&info, None)? };
+        let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+        let strides = allocator.create_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, Location::Upload).ok().filter(|b| {
+            b.mapped_ptr().is_some_and(|p| {
+                // SAFETY: the mapping is `bytes` long.
+                unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+                true
+            })
+        });
         Ok(Bindings {
             gpu,
             pool,
@@ -103,6 +115,7 @@ impl Bindings {
             sampler_heap: None,
             encoded: 0,
             filled: Vec::new(),
+            strides,
         })
     }
 
@@ -190,6 +203,7 @@ impl Bindings {
             let encoded = if heap.samplers {
                 Encoded::Sampler(self.sampler(view.as_ref()))
             } else {
+                self.stride(i, view.as_ref());
                 self.resource(view.as_ref(), memory, images)
             };
             pending.push((i, encoded));
@@ -201,6 +215,28 @@ impl Bindings {
         }
         self.write(&pending);
         let _ = before;
+    }
+
+    /// Elements of each array of the resource set.
+    pub(crate) fn views(&self) -> u32 {
+        self.views
+    }
+
+    /// The view heap's strides table, if made: buffer and bytes.
+    pub(crate) fn strides(&self) -> Option<(vk::Buffer, u64)> {
+        self.strides.as_ref().map(|b| (b.buffer, b.size))
+    }
+
+    /// Notes slot `i`'s stride and format kind in the strides table.
+    fn stride(&self, i: u32, view: Option<&View>) {
+        let Some(p) = self.strides.as_ref().and_then(|b| b.mapped_ptr()) else { return };
+        if i >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        let word = view.and_then(buffer_view).map_or(0, |b| b.stride_word());
+        // SAFETY: inside the table's mapping; the card is idle (every
+        // submission is waited for).
+        unsafe { (p as *mut u32).add(i as usize).write(word) };
     }
 
     fn sampler(&mut self, view: Option<&View>) -> vk::Sampler {
@@ -249,11 +285,10 @@ impl Bindings {
             }
             Some(View::Shader(resource, desc)) => self.view_of(*resource, desc.as_ref(), false, memory, images),
             Some(View::Unordered(resource, _, desc)) => self.view_of(*resource, desc.as_ref(), true, memory, images),
-            Some(View::Placed(_, resource_desc, desc)) if resource_desc[0] == 1 => {
-                // A buffer in title memory: from its address, to the end of
-                // the view (raw elements of four bytes by default).
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let size = u64::from(resource_desc[2]) | u64::from(resource_desc[3]) << 32;
+            Some(v @ View::Placed(_, resource_desc, _)) if resource_desc[0] == 1 => {
+                // A buffer in title memory: the view's elements.
+                let Some(b) = buffer_view(v) else { return Encoded::Null };
+                let (address, size) = (b.start, b.size.max(4));
                 match memory.buffer(address, size) {
                     Some((buffer, offset, available)) if offset % limits.1 == 0 => {
                         Encoded::Buffer(HeapSlot::StorageBuffer, buffer, offset, size.max(4).min(available).min(limits.3))
@@ -272,23 +307,8 @@ impl Bindings {
         let limits = self.limits();
         let Some(r) = crate::resource::describe(resource as crate::object::This) else { return Encoded::Null };
         if r.dimension == 1 {
-            let Some((data, len)) = crate::resource::buffer_bytes(resource as crate::object::This) else { return Encoded::Null };
-            // The buffer view: first element, element count, stride, flags
-            // (words 4-8 for shader views, 2-8 for unordered ones).
-            let (first, count, stride, flags) = match (desc, unordered) {
-                (Some(d), false) => (u64::from(d[4]) | u64::from(d[5]) << 32, d[6], d[7], d[8]),
-                (Some(d), true) => (u64::from(d[2]) | u64::from(d[3]) << 32, d[4], d[5], d[8]),
-                (None, _) => (0, (len / 4) as u32, 4, 1),
-            };
-            let element = if stride > 0 {
-                u64::from(stride)
-            } else if flags & 1 != 0 {
-                4
-            } else {
-                crate::resource::element(desc.map_or(0, |d| d[0])).map_or(4, |(bytes, _)| bytes)
-            };
-            let start = data as u64 + first * element;
-            let size = (u64::from(count) * element).max(4);
+            let Some(b) = buffer_of(resource, desc, unordered) else { return Encoded::Null };
+            let (start, size) = (b.start, b.size.max(4));
             return match memory.buffer(start, size) {
                 Some((buffer, offset, available)) if offset % limits.1 == 0 => {
                     Encoded::Buffer(HeapSlot::StorageBuffer, buffer, offset, size.min(available).min(limits.3))
@@ -412,10 +432,133 @@ impl Drop for Bindings {
     }
 }
 
+/// A buffer view as the console reads it.
+pub(crate) struct BufferView {
+    /// Title address of its first element.
+    pub(crate) start: u64,
+    /// Bytes it covers.
+    pub(crate) size: u64,
+    /// The structure stride (0: none).
+    stride: u32,
+    raw: bool,
+    format: u32,
+}
+
+impl BufferView {
+    /// Its `victory_shader::emit::SLOT_STRIDES` word: bytes per element and,
+    /// for typed views, whether the format is an integer one.
+    fn stride_word(&self) -> u32 {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        let bytes = if self.stride > 0 {
+            self.stride
+        } else if self.raw {
+            1
+        } else {
+            crate::resource::element(self.format).map_or(0, |(bytes, _)| bytes as u32)
+        };
+        let kind = if self.stride == 0 && !self.raw {
+            match self.format {
+                3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+                4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (bytes & VIEW_STRIDE_BITS) | kind
+    }
+}
+
+/// The buffer view of `resource` that `desc` describes (shader view words
+/// 4-8, unordered view words 2-8: first element, count, stride, flags);
+/// `None` if `resource` is not a buffer.
+fn buffer_of(resource: usize, desc: Option<&[u32; 10]>, unordered: bool) -> Option<BufferView> {
+    let r = crate::resource::describe(resource as crate::object::This)?;
+    if r.dimension != 1 {
+        return None;
+    }
+    let (data, len) = crate::resource::buffer_bytes(resource as crate::object::This)?;
+    Some(elements(data as u64, len, desc, unordered))
+}
+
+/// The view `desc` describes of the buffer of `len` bytes at `data`.
+fn elements(data: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool) -> BufferView {
+    let (first, count, stride, flags) = match (desc, unordered) {
+        (Some(d), false) => (u64::from(d[4]) | u64::from(d[5]) << 32, d[6], d[7], d[8]),
+        (Some(d), true) => (u64::from(d[2]) | u64::from(d[3]) << 32, d[4], d[5], d[8]),
+        (None, _) => (0, (len / 4) as u32, 4, 1),
+    };
+    let format = desc.map_or(0, |d| d[0]);
+    let raw = stride == 0 && flags & 1 != 0;
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else if raw {
+        4
+    } else {
+        crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
+    };
+    BufferView { start: data + first * element, size: u64::from(count) * element, stride, raw, format }
+}
+
+/// `view` as a buffer view, if it is one.
+pub(crate) fn buffer_view(view: &View) -> Option<BufferView> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(r, Some(d)) if d[1] == BUFFER => buffer_of(*r, Some(d), false),
+        View::Unordered(r, _, Some(d)) if d[1] == BUFFER => buffer_of(*r, Some(d), true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            // A buffer in title memory: its address and width (resource
+            // description words 4-5), the view's elements.
+            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let words: &[u32; 10] = d[..10].try_into().ok()?;
+            Some(elements(address, width, Some(words), *unordered))
+        }
+        _ => None,
+    }
+}
+
+/// The title address a view names, for shaders that take a descriptor's
+/// address as a pointer: a buffer view's first element, an acceleration
+/// structure's address.
+pub(crate) fn view_address(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = 11;
+    match view {
+        View::Shader(_, Some(d)) if d[1] == STRUCTURE => Some(u64::from(d[4]) | u64::from(d[5]) << 32),
+        _ => buffer_view(view).map(|b| b.start),
+    }
+}
+
 /// One slot's descriptor.
 enum Encoded {
     Null,
     Buffer(HeapSlot, vk::Buffer, u64, u64),
     Image(HeapSlot, vk::ImageView),
     Sampler(vk::Sampler),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elements;
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+
+    /// A buffer view's first element, size and strides-table word: a
+    /// structured view, a raw one and typed views of float and signed
+    /// integer formats.
+    #[test]
+    fn buffer_views_give_their_range_and_stride_word() {
+        // Shader view words: format, dimension, mapping, -, first (2), count, stride, flags.
+        let structured = [0, 1, 0, 0, 3, 0, 10, 48, 0, 0];
+        let v = elements(0x1000, 4096, Some(&structured), false);
+        assert_eq!((v.start, v.size, v.stride_word()), (0x1000 + 3 * 48, 480, 48));
+        let raw = [0, 1, 0, 0, 2, 0, 16, 0, 1, 0];
+        let v = elements(0x1000, 4096, Some(&raw), false);
+        assert_eq!((v.start, v.size, v.stride_word()), (0x1008, 64, 1));
+        // R32G32B32A32_FLOAT (2) and R32_SINT (43), unordered (first at words 2-3).
+        let float = [2, 1, 1, 0, 8, 0, 0, 0, 0, 0];
+        let v = elements(0, 4096, Some(&float), true);
+        assert_eq!((v.start, v.size, v.stride_word()), (16, 128, 16));
+        let sint = [43, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+        assert_eq!(elements(0, 4096, Some(&sint), true).stride_word(), 4 | VIEW_INTEGER | VIEW_SIGNED);
+    }
 }

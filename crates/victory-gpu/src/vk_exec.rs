@@ -31,6 +31,7 @@ use crate::vk_memory::{Allocator, Location, VkImage};
 use crate::vk_bind::{Bindings, Images};
 use crate::vk_import::TitleMemory;
 use crate::vk_resource::{self, Desc};
+use victory_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_VIEW_BIAS};
 
 /// A title texture on the card.
 pub(crate) struct Image {
@@ -135,7 +136,8 @@ fn texture_desc(resource: This) -> Option<Desc> {
 impl Exec {
     fn new(gpu: &'static Gpu) -> Exec {
         let memory = TitleMemory::new(gpu);
-        let bindings = crate::vk_heap::layouts(gpu).and_then(|l| Bindings::new(gpu, l).ok());
+        let allocator = Allocator::new(gpu);
+        let bindings = crate::vk_heap::layouts(gpu).and_then(|l| Bindings::new(gpu, l, &allocator).ok());
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 << 16 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 << 16 },
@@ -146,7 +148,7 @@ impl Exec {
         let pool = unsafe { gpu.device.create_descriptor_pool(&info, None) }.unwrap_or_default();
         Exec {
             gpu,
-            allocator: Allocator::new(gpu),
+            allocator,
             images: HashMap::new(),
             refused: HashMap::new(),
             stats: Stats::default(),
@@ -198,9 +200,13 @@ impl Exec {
                     bound.map_or(0, |h| (r.table - h.start) as u32)
                 }),
                 RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
+                RootType::Other(kind) => host_word(kind, root, u.dword, view_heap.as_ref(), bindings.views()),
                 _ => 0,
             };
         }
+        // Root views the shader reads through a view that begins on 16
+        // bytes, adding the difference (`USER_VIEW_BIAS`).
+        let biased: Vec<u8> = host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)).map(|u| u.slot).collect();
         // Set 0: the root views, over imported title memory.
         let set0_layout = compute.pipeline.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
         let mut sets = Vec::new();
@@ -226,13 +232,36 @@ impl Exec {
             );
             let mapped = crate::vk_root::map_bindings(&compute.pipeline.plan, &root_bindings);
             let mut infos = Vec::new();
+            // SAFETY: a plain query.
+            let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+            let align = |uniform: bool| {
+                if uniform { limits.min_uniform_buffer_offset_alignment } else { limits.min_storage_buffer_offset_alignment }.max(1)
+            };
+            let null = vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
             for m in &mapped {
                 let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else { continue };
                 let uniform = m.class == crate::vk_root::RangeKind::Cbv;
+                let srv = m.class == crate::vk_root::RangeKind::Srv;
+                // Ours, not the title's: the strides table.
+                if srv && (m.register == u32::from(SLOT_STRIDES) || m.register == u32::from(SLOT_TABLE_STRIDES)) {
+                    match bindings.strides() {
+                        Some((buffer, range)) => infos.push((binding, false, vk::DescriptorBufferInfo { buffer, offset: 0, range })),
+                        None if gpu.null_descriptors => infos.push((binding, false, null)),
+                        None => {}
+                    }
+                    continue;
+                }
                 let address = roots.get(&m.register).map_or(0, |r| r.address);
-                let info = match memory.buffer(address, 16) {
-                    Some((b, offset, available)) => vk::DescriptorBufferInfo { buffer: b, offset, range: available.min(if uniform { 65536 } else { 1 << 30 }) },
-                    None if gpu.null_descriptors => vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE },
+                let bias = if !uniform && biased.contains(&(m.register as u8)) { address & 15 } else { 0 };
+                let info = match memory.buffer(address - bias, 16) {
+                    Some((b, offset, available)) if offset % align(uniform) == 0 => {
+                        vk::DescriptorBufferInfo { buffer: b, offset, range: available.min(if uniform { 65536 } else { u64::from(limits.max_storage_buffer_range) }) }
+                    }
+                    Some(_) => {
+                        once_misaligned(address, uniform);
+                        if gpu.null_descriptors { null } else { continue }
+                    }
+                    None if gpu.null_descriptors => null,
                     None => continue,
                 };
                 infos.push((binding, uniform, info));
@@ -706,6 +735,51 @@ pub(crate) fn presented(resource: This) -> Option<(vk::Image, vk::Extent2D, vk::
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
     let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR)?;
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
+}
+
+/// A user-data dword the host computes (`RootType::Other(kind)`), from the
+/// root argument of its slot.
+fn host_word(kind: u32, root: Option<&Root>, dword: u32, view_heap: Option<&crate::descriptor::VisibleHeap>, views: u32) -> u32 {
+    use victory_shader::emit::{USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS};
+    let half = |v: u64, high: bool| if high { (v >> 32) as u32 } else { v as u32 };
+    match kind {
+        // shortcut: no copies of title memory by address yet; the copies'
+        // base is the last slot of the arrays, null unless the heap fills
+        // them all (accesses read zeros).
+        USER_MEMORY_BASE => views.saturating_sub(1),
+        // All of every group.
+        USER_DISPATCH_THREADS_X => 0,
+        USER_VIEW_BIAS => root.map_or(0, |r| (r.address & 15) as u32),
+        k if k == USER_ROOT_ADDRESS || k == USER_ROOT_ADDRESS + 1 => root.map_or(0, |r| half(r.address, k != USER_ROOT_ADDRESS)),
+        k if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
+            let Some(r) = root else { return 0 };
+            if r.table == 0 || view_heap.is_none() {
+                return 0;
+            }
+            let address = crate::descriptor::view(r.table + u64::from(dword) * 4)
+                .and_then(|v| crate::vk_bind::view_address(&v))
+                .unwrap_or(0);
+            half(address, k != USER_VIEW_ADDRESS)
+        }
+        _ => {
+            static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&kind) {
+                said.push(kind);
+                tracing::warn!(kind = format_args!("{kind:#x}"), "a shader reads a host value the Vulkan path does not know: 0");
+            }
+            0
+        }
+    }
+}
+
+/// Says (a few times) that a root view's address is not aligned for a
+/// Vulkan buffer descriptor.
+fn once_misaligned(address: u64, uniform: bool) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!(address = format_args!("{address:#x}"), uniform, "a root view is not aligned for Vulkan: bound null");
+    }
 }
 
 /// Bytes per texel (per block for compressed formats) of `format`, for
