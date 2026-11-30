@@ -52,6 +52,10 @@ pub(crate) struct Image {
     writes: [u64; 3],
     /// The last draw that rendered to it, for the log.
     last_draw: String,
+    /// Found changed when last looked at: looked at again every submission
+    /// (video frames, written by the CPU each frame) until it has stayed the
+    /// same for [`COOL`] looks; the looks it has stayed the same.
+    hot: Option<u32>,
 }
 
 impl Image {
@@ -260,7 +264,18 @@ impl Exec {
         }
         let hash = *blake3::hash(&tiled).as_bytes();
         if image.content == Some(hash) {
+            // Unchanged: a hot image cools after a while.
+            if let Some(quiet) = image.hot.as_mut() {
+                *quiet += 1;
+                if *quiet >= COOL {
+                    image.hot = None;
+                }
+            }
             return;
+        }
+        // Changed after its first upload: hot from now on.
+        if image.content.is_some() {
+            image.hot = Some(0);
         }
         // Linear rows of every subresource, one after another.
         let three_d = plane.desc.dimension == victory_formats::texture::Dimension::Tex3d;
@@ -977,6 +992,7 @@ impl Exec {
                             looked: 0,
                             writes: [0; 3],
                             last_draw: String::new(),
+                            hot: None,
                         },
                     );
                     self.upload(key);
@@ -1019,15 +1035,18 @@ impl Exec {
     fn relook(&mut self) {
         let due = self.stats.submissions.saturating_sub(RELOOK);
         let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL | vk_resource::FLAG_UNORDERED;
-        let mut stale: Vec<(u64, usize)> = self
+        let now = self.stats.submissions;
+        // Hot images every submission, first; the others when due.
+        let mut stale: Vec<(bool, u64, usize)> = self
             .images
             .iter()
-            .filter(|(_, i)| i.looked <= due && i.desc.flags & written == 0 && i.aspect == vk::ImageAspectFlags::COLOR)
-            .map(|(&k, i)| (i.looked, k))
+            .filter(|(_, i)| i.desc.flags & written == 0 && i.aspect == vk::ImageAspectFlags::COLOR)
+            .filter(|(_, i)| i.looked <= due || (i.hot.is_some() && i.looked < now))
+            .map(|(&k, i)| (i.hot.is_none(), i.looked, k))
             .collect();
         stale.sort_unstable();
         let mut budget = RELOOK_BYTES;
-        for (_, key) in stale {
+        for (cold, _, key) in stale {
             let Some(bytes) = crate::resource::texture_memory(key as This)
                 .and_then(|(_, d)| crate::resource::texture_layout(&d))
                 .map(|t| t.planes[0].layout.size)
@@ -1037,7 +1056,8 @@ impl Exec {
                 }
                 continue;
             };
-            if bytes > budget && budget < RELOOK_BYTES {
+            // (Hot images are not held back by the budget.)
+            if cold && bytes > budget && budget < RELOOK_BYTES {
                 break;
             }
             budget = budget.saturating_sub(bytes);
@@ -1716,6 +1736,9 @@ fn root_set(
 /// Submissions between two looks at a texture's title memory (streamed
 /// pages, movie frames and glyph atlases change it).
 const RELOOK: u64 = 32;
+/// Looks a hot image stays the same before it is looked at only when due.
+const COOL: u32 = 64;
+
 /// Bytes of texture memory looked at again per submission, at most (one
 /// texture larger than that alone).
 const RELOOK_BYTES: u64 = 64 << 20;
