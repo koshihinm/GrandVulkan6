@@ -43,6 +43,9 @@ pub(crate) enum Cmd {
     /// A root CBV, SRV or UAV: its GPU address.
     View { compute: bool, slot: u32, address: u64 },
     IndexBuffer { address: u64, size: u32, format: u32 },
+    /// `IASetVertexBuffers`: from slot `start`, each view's address, bytes
+    /// and stride.
+    VertexBuffers { start: u32, views: Vec<(u64, u32, u32)> },
     Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
     DrawIndexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch { x: u32, y: u32, z: u32 },
@@ -137,6 +140,12 @@ pub(crate) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         None => Cmd::IndexBuffer { address: 0, size: 0, format: 0 },
     };
     record(this, cmd);
+}
+pub(crate) extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const IndexView) {
+    // `D3D12_VERTEX_BUFFER_VIEW` has the index view's layout: address,
+    // bytes, then the stride where the index view has its format.
+    let views = items(views, count).iter().map(|v| (v.address, v.size, v.format)).collect();
+    record(this, Cmd::VertexBuffers { start, views });
 }
 pub(crate) extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
     let rtvs: Vec<u64> = if one_range != 0 && !handles.is_null() {

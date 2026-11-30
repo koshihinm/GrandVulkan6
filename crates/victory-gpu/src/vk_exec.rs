@@ -89,6 +89,8 @@ struct Exec {
     last: Vec<String>,
     /// `VK_EXT_mesh_shader`'s commands, with the extension.
     mesh: Option<ash::ext::mesh_shader::Device>,
+    /// Zeros, for vertex inputs no vertex buffer feeds (stride 0).
+    zeros: Option<crate::vk_memory::VkBuffer>,
     /// Indirect mesh dispatches' group counts (x from title memory, y and
     /// z 1), and the slots this submission used.
     indirect: Option<crate::vk_memory::VkBuffer>,
@@ -107,6 +109,8 @@ struct DrawState {
     /// Address, bytes, `DXGI_FORMAT`.
     index: (u64, u32, u32),
     blend: Option<[f32; 4]>,
+    /// The vertex buffers by slot: address, bytes, stride.
+    vertex_buffers: HashMap<u32, (u64, u32, u32)>,
     stencil: u32,
     bounds: Option<(f32, f32)>,
 }
@@ -216,6 +220,7 @@ impl Exec {
             mesh: gpu.mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&gpu.instance, &gpu.device)),
             indirect: None,
             indirect_used: 0,
+            zeros: None,
         }
     }
 
@@ -682,9 +687,43 @@ impl Exec {
                 }
             }
         }
+        // The vertex buffers the pipeline's bindings read, over title memory.
+        let mut vertex: Vec<(u32, vk::Buffer, u64, u64, u64)> = Vec::new();
+        if !g.mesh {
+            for b in &g.vertex_bindings {
+                if b.binding == crate::vk_title::ZERO_BINDING {
+                    if self.zeros.is_none() {
+                        self.zeros = self
+                            .allocator
+                            .create_buffer(64, vk::BufferUsageFlags::VERTEX_BUFFER, Location::Upload)
+                            .ok()
+                            .filter(|z| z.write(0, &[0; 64]).is_ok());
+                    }
+                    if let Some(z) = &self.zeros {
+                        vertex.push((b.binding, z.buffer, 0, 64, 0));
+                    }
+                    continue;
+                }
+                let found = st.vertex_buffers.get(&b.binding).and_then(|&(address, size, stride)| {
+                    memory.buffer(address, u64::from(size)).map(|(buf, offset, available)| (buf, offset, u64::from(size).min(available), u64::from(stride)))
+                });
+                match found {
+                    Some((buf, offset, size, stride)) if size > 0 => vertex.push((b.binding, buf, offset, size, stride)),
+                    _ if gpu.null_descriptors => vertex.push((b.binding, vk::Buffer::null(), 0, vk::WHOLE_SIZE, 0)),
+                    _ => {
+                        self.memory = Some(memory);
+                        self.bindings = Some(bindings);
+                        return false;
+                    }
+                }
+            }
+        }
         // SAFETY: recording in a render scope; the pipeline, layout and sets match.
         unsafe {
             device.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::GRAPHICS, vk_pipeline);
+            for &(binding, buf, offset, size, stride) in &vertex {
+                device.cmd_bind_vertex_buffers2(buffer, binding, &[buf], &[offset], Some(&[size]), Some(&[stride]));
+            }
             device.cmd_bind_descriptor_sets(buffer, vk::PipelineBindPoint::GRAPHICS, g.layout.pipeline_layout, 0, &sets, &[]);
             if let Some(range) = g.layout.push {
                 let words = push.len().min((range.size / 4) as usize);
@@ -1090,6 +1129,11 @@ impl Exec {
                 Cmd::StencilRef(v) => st.stencil = *v,
                 Cmd::DepthBounds(min, max) => st.bounds = Some((*min, *max)),
                 Cmd::IndexBuffer { address, size, format } => st.index = (*address, *size, *format),
+                Cmd::VertexBuffers { start, views } => {
+                    for (i, v) in views.iter().enumerate() {
+                        st.vertex_buffers.insert(start + i as u32, *v);
+                    }
+                }
                 Cmd::Heaps(h) => heaps.clone_from(h),
                 Cmd::Constants { compute: true, slot, offset, values } => {
                     let c = &mut roots.entry(*slot).or_default().constants;

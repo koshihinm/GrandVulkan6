@@ -106,6 +106,9 @@ pub struct BindingMap {
     /// Record the outputs ([`recorded_outputs`]) of the stage before the
     /// pixel stage.
     pub record_outputs: bool,
+    /// Record the inputs ([`recorded_inputs`]): the vertex stage's, for its
+    /// input layout.
+    pub record_inputs: bool,
     /// The previous stage's outputs: the inputs of the same semantic and
     /// index take their locations (the stages' signatures pack registers
     /// apart).
@@ -546,6 +549,28 @@ std::thread_local! {
     static OUTPUTS: std::cell::RefCell<(Vec<IoLink>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
 
+std::thread_local! {
+    /// The inputs the conversion running on this thread declared
+    /// ([`BindingMap::record_inputs`]).
+    static INPUTS: std::cell::RefCell<Vec<IoLink>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The inputs the last conversion on this thread declared (vertex inputs:
+/// what the input layout feeds), if it was asked to record them.
+pub fn recorded_inputs() -> Vec<IoLink> {
+    INPUTS.with(|i| i.borrow().clone())
+}
+
+unsafe extern "C" fn record_input(_: *mut c_void, d3d: *const D3dStageIo, vk: *mut VulkanStageIo) -> u8 {
+    // SAFETY: the converter passes both, the semantic a C string.
+    let (d3d, vk) = unsafe { (&*d3d, &*vk) };
+    let semantic = if d3d.semantic.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(d3d.semantic) }.to_string_lossy().into_owned() };
+    INPUTS.with(|i| {
+        i.borrow_mut().push(IoLink { semantic, index: d3d.semantic_index, location: vk.location, component: vk.component, flags: vk.flags })
+    });
+    1
+}
+
 /// The outputs the last conversion on this thread declared, if it was asked
 /// to record them.
 pub fn recorded_outputs() -> Vec<IoLink> {
@@ -805,6 +830,10 @@ pub fn convert(
             (api.set_uav_remapper)(h.converter, uav_remap, user);
             (api.set_cbv_remapper)(h.converter, cbv_remap, user);
             OUTPUTS.with(|o| *o.borrow_mut() = (Vec::new(), 0));
+            INPUTS.with(|i| i.borrow_mut().clear());
+            if let (true, Some(set)) = (map.record_inputs, api.set_stage_input_remapper) {
+                set(h.converter, record_input, user);
+            }
             if let (true, Some(set)) = (map.record_outputs, api.set_stage_output_remapper) {
                 set(h.converter, record_output, user);
             }
@@ -1051,6 +1080,7 @@ mod tests {
             static_samplers: None,
             static_sampler_base: 0,
             record_outputs: false,
+            record_inputs: false,
             link_inputs: None,
         }
     }

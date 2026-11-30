@@ -273,12 +273,14 @@ impl Gpu {
     /// (`main` each), rendering to `colors` (`UNDEFINED`: no target there)
     /// and `depth` (`UNDEFINED`: none). Viewports, scissors, the stencil
     /// reference and blend constants are dynamic, and the topology too
-    /// (within the state's topology type) without a mesh stage.
+    /// (within the state's topology type) without a mesh stage, and so are
+    /// the vertex bindings' strides.
     pub(crate) fn create_title_graphics(
         &self,
         stages: &[(vk::ShaderStageFlags, vk::ShaderModule)],
         layout: vk::PipelineLayout,
         state: &GraphicsState,
+        vertex: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription]),
         colors: &[vk::Format],
         depth: vk::Format,
     ) -> Result<vk::Pipeline, vk::Result> {
@@ -287,7 +289,9 @@ impl Gpu {
             .map(|&(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"))
             .collect();
         let mesh = stages.iter().any(|(s, _)| s.contains(vk::ShaderStageFlags::MESH_EXT));
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(vertex.0)
+            .vertex_attribute_descriptions(vertex.1);
         let topology = match state.topology {
             1 => vk::PrimitiveTopology::POINT_LIST,
             2 => vk::PrimitiveTopology::LINE_LIST,
@@ -350,6 +354,10 @@ impl Gpu {
         ];
         if !mesh {
             dynamic_states.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+        }
+        // Strides come with the vertex buffers the list binds.
+        if !mesh && !vertex.0.is_empty() {
+            dynamic_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
         }
         if has_depth && d[13] != 0 {
             dynamic_states.push(vk::DynamicState::DEPTH_BOUNDS);

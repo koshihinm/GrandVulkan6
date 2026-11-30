@@ -64,6 +64,7 @@ pub fn binding_map(plan: &Plan, mapped: &[Mapped], heap: Option<spirv::Heap>) ->
         static_samplers: None,
         static_sampler_base: 0,
         record_outputs: false,
+        record_inputs: false,
         link_inputs: None,
     }
 }

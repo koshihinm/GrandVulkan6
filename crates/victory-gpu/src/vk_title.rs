@@ -76,6 +76,10 @@ pub(crate) struct Graphics {
     pub(crate) state: Arc<GraphicsState>,
     /// Whether it has a mesh stage (drawn with mesh dispatches).
     pub(crate) mesh: bool,
+    /// The vertex input: a binding per vertex buffer slot the input layout
+    /// reads (strides dynamic), an attribute per vertex stage input.
+    pub(crate) vertex_bindings: Vec<ash::vk::VertexInputBindingDescription>,
+    vertex_attributes: Vec<ash::vk::VertexInputAttributeDescription>,
     /// The first stage's hash, as the log names it.
     pub(crate) hash: String,
     /// The pipelines made, by target formats; `None` if one was refused.
@@ -89,7 +93,8 @@ impl Graphics {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         *made.entry((colors.to_vec(), depth)).or_insert_with(|| {
             let stages: Vec<_> = self.modules.iter().map(|(s, m)| (*s, m.handle)).collect();
-            match gpu.create_title_graphics(&stages, self.layout.pipeline_layout, &self.state, colors, depth) {
+            let vertex = (&self.vertex_bindings[..], &self.vertex_attributes[..]);
+            match gpu.create_title_graphics(&stages, self.layout.pipeline_layout, &self.state, vertex, colors, depth) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let written = self.write_refused(colors, depth);
@@ -346,6 +351,7 @@ pub(crate) fn make_graphics(
     let mut order: Vec<usize> = (0..stages.len()).collect();
     order.sort_by_key(|&i| stages[i].stage == HwStage::Ps);
     let mut outputs: Option<Vec<spirv::IoLink>> = None;
+    let mut vertex_inputs: Vec<spirv::IoLink> = Vec::new();
     let mut converted = Vec::new();
     for i in order {
         let (host, &stage, &offset) = (&stages[i], &flags[i], &offsets[i]);
@@ -362,12 +368,16 @@ pub(crate) fn make_graphics(
         }
         let pixel = host.stage == HwStage::Ps;
         map.record_outputs = !pixel;
+        map.record_inputs = host.stage == HwStage::Vs;
         if pixel {
             map.link_inputs = outputs.clone();
         }
         let words = spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
         if !pixel {
             outputs = Some(spirv::recorded_outputs());
+        }
+        if host.stage == HwStage::Vs {
+            vertex_inputs = spirv::recorded_inputs();
         }
         let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
         converted.push((i, stage, module, words, GraphicsStage { host: host.clone(), push_offset: offset }));
@@ -395,6 +405,7 @@ pub(crate) fn make_graphics(
         )
         .map_err(|e| format!("layout: {e}"))?;
     let mesh = flags.contains(&S::MESH_EXT);
+    let (vertex_bindings, vertex_attributes) = vertex_input(&vertex_inputs, &state.inputs);
     let graphics = Graphics {
         layout,
         plan,
@@ -408,6 +419,8 @@ pub(crate) fn make_graphics(
         user_data_dwords,
         state,
         mesh,
+        vertex_bindings,
+        vertex_attributes,
         hash: hash.to_owned(),
         made: Mutex::new(HashMap::new()),
     };
@@ -419,6 +432,51 @@ pub(crate) fn make_graphics(
         return Err("Vulkan refused the pipeline".into());
     }
     Ok(graphics)
+}
+
+/// The binding the vertex inputs the input layout does not feed read from:
+/// a buffer of zeros (stride 0), bound by the executor.
+pub(crate) const ZERO_BINDING: u32 = 31;
+
+/// The vertex input of a vertex stage whose `inputs` (semantic, index,
+/// location) the input `layout` feeds: an attribute per input at its
+/// element's slot (a binding) and offset (elements after the previous one
+/// where the layout says so); an input no element feeds reads zeros at
+/// [`ZERO_BINDING`].
+fn vertex_input(
+    inputs: &[spirv::IoLink],
+    layout: &[crate::pipeline::InputElement],
+) -> (Vec<ash::vk::VertexInputBindingDescription>, Vec<ash::vk::VertexInputAttributeDescription>) {
+    use ash::vk;
+    // Each element's offset in its slot.
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    let offsets: Vec<u32> = layout
+        .iter()
+        .map(|e| {
+            let at = next.entry(e.slot).or_insert(0);
+            let offset = if e.offset == u32::MAX { *at } else { e.offset };
+            let bytes = crate::resource::element(e.format).map_or(4, |(b, _)| b as u32);
+            *at = offset + bytes;
+            offset
+        })
+        .collect();
+    let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
+    let mut attributes = Vec::new();
+    for input in inputs {
+        let found = layout.iter().zip(&offsets).find(|(e, _)| e.index == input.index && e.semantic.eq_ignore_ascii_case(&input.semantic));
+        let (binding, format, offset, rate) = match found.and_then(|(e, &o)| crate::vk_resource::format(e.format).map(|f| (e, f, o))) {
+            Some((e, format, offset)) => {
+                let rate = if e.per_instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX };
+                (e.slot, format, offset, rate)
+            }
+            None => (ZERO_BINDING, vk::Format::R32G32B32A32_SFLOAT, 0, vk::VertexInputRate::VERTEX),
+        };
+        if !bindings.iter().any(|b| b.binding == binding) {
+            bindings.push(vk::VertexInputBindingDescription { binding, stride: 0, input_rate: rate });
+        }
+        attributes.push(vk::VertexInputAttributeDescription { location: input.location, binding, format, offset });
+    }
+    (bindings, attributes)
 }
 
 /// `host`'s SPIR-V, with its root user data as push constants, its root
@@ -465,7 +523,25 @@ fn short(why: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tally, short};
+    use super::{Tally, ZERO_BINDING, short, vertex_input};
+    use crate::pipeline::InputElement;
+    use victory_shader::emit::spirv::IoLink;
+
+    /// Vertex inputs take their layout element's slot, format and offset
+    /// (appended elements after the previous one in the slot); an input the
+    /// layout does not feed reads the zero binding.
+    #[test]
+    fn vertex_inputs_follow_the_input_layout() {
+        let link = |semantic: &str, location| IoLink { semantic: semantic.into(), index: 0, location, component: 0, flags: 0 };
+        let element = |semantic: &str, format, offset| InputElement { semantic: semantic.into(), index: 0, format, slot: 0, offset, per_instance: false };
+        // POSITION R32G32B32_FLOAT at 0, COLOR R8G8B8A8_UNORM appended (12).
+        let layout = [element("POSITION", 6, 0), element("COLOR", 28, u32::MAX)];
+        let (bindings, attributes) = vertex_input(&[link("position", 0), link("COLOR", 1), link("TEXCOORD", 2)], &layout);
+        assert_eq!(bindings.iter().map(|b| b.binding).collect::<Vec<_>>(), [0, ZERO_BINDING]);
+        let a: Vec<(u32, u32, u32)> = attributes.iter().map(|a| (a.location, a.binding, a.offset)).collect();
+        assert_eq!(a, [(0, 0, 0), (1, 0, 12), (2, ZERO_BINDING, 0)]);
+        assert_eq!(attributes[1].format, ash::vk::Format::R8G8B8A8_UNORM);
+    }
 
     #[test]
     fn reasons_are_tallied_without_their_numbers() {

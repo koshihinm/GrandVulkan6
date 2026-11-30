@@ -134,6 +134,45 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: Vec<u32>,
     pub(crate) depth_format: u32,
     pub(crate) samples: u32,
+    /// The input layout (`D3D12_INPUT_ELEMENT_DESC`s): what the vertex
+    /// stage's inputs are read from in the vertex buffers.
+    pub(crate) inputs: Vec<InputElement>,
+}
+
+/// One element of an input layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InputElement {
+    pub(crate) semantic: String,
+    pub(crate) index: u32,
+    /// `DXGI_FORMAT`.
+    pub(crate) format: u32,
+    /// The vertex buffer slot.
+    pub(crate) slot: u32,
+    /// Bytes into the slot's element; `u32::MAX`: after the previous one.
+    pub(crate) offset: u32,
+    pub(crate) per_instance: bool,
+}
+
+/// The `count` elements of an input layout at `at` (32 bytes each: semantic
+/// name, index, format, slot, offset, class, step rate), copied out of the
+/// title's memory.
+fn input_layout(at: *const u8, count: u32) -> Vec<InputElement> {
+    if at.is_null() || count > 64 {
+        return Vec::new();
+    }
+    (0..count as usize)
+        .filter_map(|i| {
+            // SAFETY: the title passes `count` elements.
+            let e: [u32; 8] = unsafe { words(at.add(i * 32)) };
+            let name = (u64::from(e[0]) | u64::from(e[1]) << 32) as *const std::ffi::c_char;
+            if name.is_null() {
+                return None;
+            }
+            // SAFETY: the title passes a NUL-terminated semantic name.
+            let semantic = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned();
+            Some(InputElement { semantic, index: e[2], format: e[3], slot: e[4], offset: e[5], per_instance: e[6] == 1 })
+        })
+        .collect()
 }
 
 impl Default for GraphicsState {
@@ -155,6 +194,7 @@ impl Default for GraphicsState {
             targets: Vec::new(),
             depth_format: 0,
             samples: 1,
+            inputs: Vec::new(),
         }
     }
 }
@@ -299,6 +339,11 @@ pub(crate) extern "system" fn create_graphics(
             targets: formats[..count].to_vec(),
             depth_format: words::<1>(at.add(0x264))[0],
             samples: words::<1>(at.add(0x268))[0].max(1),
+            // `D3D12_INPUT_LAYOUT_DESC` at 0x228: elements, count.
+            inputs: {
+                let w: [u32; 3] = words(at.add(0x228));
+                input_layout((u64::from(w[0]) | u64::from(w[1]) << 32) as *const u8, w[2])
+            },
         }
     };
     hand_out(
@@ -433,6 +478,11 @@ pub(crate) extern "system" fn create_stream(
                 }
                 16 => state.depth_format = words::<1>(data)[0],
                 17 => state.samples = words::<1>(data)[0].max(1),
+                12 => {
+                    // The layout description is 8-aligned: at +8.
+                    let w: [u32; 3] = words(desc.stream.add(at + 8));
+                    state.inputs = input_layout((u64::from(w[0]) | u64::from(w[1]) << 32) as *const u8, w[2]);
+                }
                 _ => {}
             }
         }
