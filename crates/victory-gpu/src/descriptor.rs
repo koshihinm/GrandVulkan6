@@ -167,6 +167,66 @@ pub(crate) fn target_view(handle: u64) -> Option<TargetView> {
     Some(TargetView { resource: record.resource, format, mip, layer, depth })
 }
 
+/// A shader-visible view heap of `count` slots in memory of ours, for tests.
+#[cfg(test)]
+pub(crate) fn test_visible_heap(count: u32) -> This {
+    #[repr(C)]
+    struct WithPlacement(HeapDesc, Placement);
+    let desc = WithPlacement(HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }, Placement { address: 0, size: 0 });
+    let mut out = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK);
+    out
+}
+
+/// A shader-visible heap: its object, first slot, slot count and kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleHeap {
+    pub(crate) object: usize,
+    pub(crate) start: u64,
+    pub(crate) count: u32,
+    pub(crate) samplers: bool,
+}
+
+/// The shader-visible heaps made (kept: heaps are few and live long).
+static VISIBLE: std::sync::Mutex<Vec<VisibleHeap>> = std::sync::Mutex::new(Vec::new());
+
+/// The shader-visible heap whose slots hold `handle`, if one does.
+pub(crate) fn visible_heap_of(handle: u64) -> Option<VisibleHeap> {
+    VISIBLE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|h| {
+        let step = if h.samplers { 16 } else { 32 };
+        (h.start..h.start + u64::from(h.count) * step).contains(&handle)
+    }).copied()
+}
+
+/// The shader-visible heap of `object`, if it is one.
+pub(crate) fn visible_heap(object: usize) -> Option<VisibleHeap> {
+    VISIBLE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|h| h.object == object).copied()
+}
+
+/// Descriptor slots written since the last [`take_written`]: `(first
+/// slot's address, count)`, at most [`MOST_WRITTEN`] runs (past that, a
+/// caller looks at every slot again: `None`).
+static WRITTEN: std::sync::Mutex<(Vec<(u64, u32)>, bool)> = std::sync::Mutex::new((Vec::new(), false));
+const MOST_WRITTEN: usize = 1 << 16;
+
+fn written(at: u64, count: u32) {
+    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if w.0.len() < MOST_WRITTEN {
+        w.0.push((at, count));
+    } else {
+        w.1 = true;
+    }
+}
+
+/// The slots written since the last call; `None` if too many to list.
+pub(crate) fn take_written() -> Option<Vec<(u64, u32)>> {
+    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let over = std::mem::take(&mut w.1);
+    let runs = std::mem::take(&mut w.0);
+    (!over).then_some(runs)
+}
+
 /// Device method: records the view at `handle` (descriptor memory).
 pub(crate) extern "system" fn create_rtv(
     _: This,
@@ -282,6 +342,8 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// generation; [`CONSTANT`], a constant buffer view, whole; [`PLACED`], a
 /// view of placed memory: its address and the number of its shape.
 const KIND_SHIFT: u32 = 30;
+/// Table generations stay below the kind bits (and above 0).
+const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
 /// Bits of a constant buffer view's address in its record: any address a
@@ -433,6 +495,64 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
+/// The 62 bits two record words carry beside their kind.
+fn payload(i: u32, generation: u32) -> u64 {
+    u64::from(generation & GENERATIONS) << 32 | u64::from(i)
+}
+
+/// The constant buffer view [`constant_words`] named.
+fn constant_of(i: u32, generation: u32) -> View {
+    let payload = payload(i, generation);
+    let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+    let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+impl Views {
+    /// The placed view [`placed_words`] named.
+    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
+        let payload = payload(i, generation);
+        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&rest[..10]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        desc[12..].copy_from_slice(&rest[10..]);
+        Some(View::Placed(unordered, resource, desc))
+    }
+}
+
+/// The view a record's words name, if it is still alive.
+fn view_at(i: u32, generation: u32) -> Option<View> {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            let (view, current) = views.list.get(i as usize)?;
+            (*current == generation).then(|| view.clone())
+        }
+        CONSTANT => Some(constant_of(i, generation)),
+        PLACED => views_read().placed_of(i, generation),
+        _ => None,
+    }
+}
+
+/// The view recorded in the descriptor slot at `handle`, if one is (and
+/// its resource is alive).
+pub(crate) fn view(handle: u64) -> Option<View> {
+    if handle == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    if !crate::memory::read_into(handle as *const u8, &mut bytes) {
+        return None;
+    }
+    let word = |k: usize| u32::from_le_bytes(bytes[k * 4..k * 4 + 4].try_into().unwrap_or_default());
+    if word(0) != VIEW_TAG {
+        return None;
+    }
+    view_at(word(1), word(2))
+}
+
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -463,6 +583,7 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    written(handle, 1);
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
@@ -549,6 +670,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         return;
     };
     let len = u64::from(count) * step;
+    if dst != 0 {
+        written(dst, count);
+    }
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         // SAFETY: as above.
@@ -651,8 +775,18 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
     });
-    let _ = visible;
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    let hr = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    if visible && hr == crate::object::S_OK && !out.is_null() {
+        // SAFETY: just handed out.
+        let made = unsafe { *out } as usize;
+        VISIBLE.lock().unwrap_or_else(|e| e.into_inner()).push(VisibleHeap {
+            object: made,
+            start,
+            count: desc.count,
+            samplers: desc.kind == SAMPLERS,
+        });
+    }
+    hr
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

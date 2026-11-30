@@ -28,14 +28,37 @@ use crate::vk_gpu::Gpu;
 use crate::vk_pipeline::{VkCompute, binding_map};
 use crate::vk_root::{self, HostRootInput, Visibility};
 
-/// What the worker is given: a pipeline's shaders, by stage.
+/// What the worker is given: a pipeline (the title's object) and its
+/// shaders, by stage.
 struct Job {
+    pipeline: usize,
     shaders: Vec<Arc<Shader>>,
 }
 
-/// Hands `shaders`, a pipeline the title just bound for the first time, to
-/// the worker.
-pub(crate) fn bound(shaders: &[Arc<Shader>]) {
+/// A compute pipeline made for a title pipeline, with the translation it
+/// was made from (what fills its root arguments).
+pub(crate) struct Compute {
+    pub(crate) pipeline: VkCompute,
+    pub(crate) host: Arc<HostShader>,
+}
+
+/// The compute pipelines made, by the title's pipeline object.
+static COMPUTE: Mutex<Option<HashMap<usize, Arc<Compute>>>> = Mutex::new(None);
+
+/// The compute pipeline made for the title's `pipeline`, if it is made.
+pub(crate) fn compute(pipeline: usize) -> Option<Arc<Compute>> {
+    COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&pipeline).cloned()
+}
+
+/// Registers a compute pipeline made elsewhere (tests).
+#[cfg(test)]
+pub(crate) fn register(pipeline: usize, compute: Compute) {
+    COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pipeline, Arc::new(compute));
+}
+
+/// Hands `shaders`, the title's `pipeline` just bound for the first time,
+/// to the worker.
+pub(crate) fn bound(pipeline: usize, shaders: &[Arc<Shader>]) {
     static WORKER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         if std::env::var_os("VICTORY_VK_PIPELINES").is_some_and(|v| v == "0") {
@@ -58,7 +81,7 @@ pub(crate) fn bound(shaders: &[Arc<Shader>]) {
         started.ok().map(|_| Mutex::new(send))
     });
     if let Some(send) = worker {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Job { shaders: shaders.to_vec() });
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(Job { pipeline, shaders: shaders.to_vec() });
     }
 }
 
@@ -105,16 +128,8 @@ impl Tally {
 fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
     // SAFETY: a plain query.
     let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
-    let heap = match gpu.create_heap_layouts() {
-        Ok(heap) => heap,
-        Err(e) => {
-            tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
-            None
-        }
-    };
+    let heap = crate::vk_heap::layouts(gpu);
     let mut translated: HashMap<String, Result<Arc<HostShader>, String>> = HashMap::new();
-    // Kept for the run: what the recording will bind.
-    let mut made: Vec<VkCompute> = Vec::new();
     let mut tally = Tally::default();
     while let Ok(job) = jobs.recv() {
         let result = (|| {
@@ -132,9 +147,13 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
             match hosts.as_slice() {
                 [only] if matches!(only.stage, HwStage::Cs) => {
                     let compute = gpu
-                        .create_compute_from_host_shader(&api, only, false, limits.max_push_constants_size, heap.as_ref())
+                        .create_compute_from_host_shader(&api, only, false, limits.max_push_constants_size, heap)
                         .map_err(|e| short(&format!("compute: {e}")))?;
-                    made.push(compute);
+                    COMPUTE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashMap::new)
+                        .insert(job.pipeline, Arc::new(Compute { pipeline: compute, host: only.clone() }));
                     Ok(true)
                 }
                 stages => {

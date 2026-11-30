@@ -8,9 +8,12 @@
 //! become plain memory barriers.
 //!
 //! What runs so far: render target and depth clears, texture to texture
-//! copies, barriers; the presented texture is shown in the window
-//! ([`presented`]). Draws and dispatches are recorded but not run yet:
-//! they need title memory on the card and the heaps' descriptors.
+//! copies, barriers, and compute dispatches (their root arguments: user
+//! data as push constants, root views over imported title memory
+//! (`vk_import`), the heaps as the Vulkan heap sets (`vk_bind`), the
+//! immediate samplers); the presented texture is shown in the window
+//! ([`presented`]). Draws are recorded but not run yet.
+//! `VICTORY_VK_DISPATCH=0` leaves dispatches out.
 //!
 //! shortcuts: every submission waits for the card; images are never
 //! freed (a resource released and another made at the same address with
@@ -25,6 +28,8 @@ use crate::object::This;
 use crate::record::Cmd;
 use crate::vk_gpu::Gpu;
 use crate::vk_memory::{Allocator, Location, VkImage};
+use crate::vk_bind::{Bindings, Images};
+use crate::vk_import::TitleMemory;
 use crate::vk_resource::{self, Desc};
 
 /// A title texture on the card.
@@ -54,11 +59,30 @@ struct Exec {
     /// Images that could not be made, by address, with why (said once).
     refused: HashMap<usize, String>,
     stats: Stats,
+    /// Image views made for descriptors: by image, format, mips.
+    views: HashMap<(usize, vk::Format, u32, u32), vk::ImageView>,
+    /// Title memory imported into Vulkan.
+    memory: Option<TitleMemory>,
+    /// The title's heaps as the Vulkan heap sets.
+    bindings: Option<Bindings>,
+    /// Descriptor sets of one submission (root views, the immediate
+    /// samplers); reset after each.
+    pool: vk::DescriptorPool,
+}
+
+/// A root argument, as the list set it.
+#[derive(Clone, Debug, Default)]
+struct Root {
+    constants: Vec<u32>,
+    table: u64,
+    address: u64,
 }
 
 #[derive(Default)]
 struct Stats {
     submissions: u64,
+    /// Dispatches run on the card.
+    dispatched: u64,
     clears: u64,
     copies: u64,
     /// Recorded but not run: draws, dispatches.
@@ -104,7 +128,128 @@ fn texture_desc(resource: This) -> Option<Desc> {
 
 impl Exec {
     fn new(gpu: &'static Gpu) -> Exec {
-        Exec { gpu, allocator: Allocator::new(gpu), images: HashMap::new(), refused: HashMap::new(), stats: Stats::default() }
+        let memory = TitleMemory::new(gpu);
+        let bindings = crate::vk_heap::layouts(gpu).and_then(|l| Bindings::new(gpu, l).ok());
+        let sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 << 16 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 << 16 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 << 14 },
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1 << 15).pool_sizes(&sizes);
+        // SAFETY: plain creation.
+        let pool = unsafe { gpu.device.create_descriptor_pool(&info, None) }.unwrap_or_default();
+        Exec {
+            gpu,
+            allocator: Allocator::new(gpu),
+            images: HashMap::new(),
+            refused: HashMap::new(),
+            stats: Stats::default(),
+            views: HashMap::new(),
+            memory,
+            bindings,
+            pool,
+        }
+    }
+
+    /// Records a dispatch of the title's compute `pipeline` with the root
+    /// arguments `roots` and the heaps `heaps`; `false` if it cannot run yet
+    /// (no Vulkan pipeline, no imported memory or heap sets).
+    fn dispatch(&mut self, buffer: vk::CommandBuffer, pipeline: usize, roots: &HashMap<u32, Root>, heaps: &[usize], groups: [u32; 3]) -> bool {
+        use victory_shader::RootType;
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_DISPATCH").is_some_and(|v| v == "0")) {
+            return false;
+        }
+        let Some(compute) = crate::vk_title::compute(pipeline) else { return false };
+        let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
+        bindings.update(heaps, &mut memory, self);
+        let gpu = self.gpu;
+        let device = &gpu.device;
+        let host = &compute.host;
+        let heap_start = |samplers: bool| {
+            heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| h.samplers == samplers).map_or(0, |h| h.start)
+        };
+        // The user data: each dword from the root argument that fills it.
+        let mut user = vec![0u32; host.user_data_dwords() as usize];
+        for u in &host.user_data {
+            let Some(at) = user.get_mut(u.index as usize) else { continue };
+            let root = roots.get(&u32::from(u.slot));
+            *at = match u.root {
+                RootType::Constants => root.and_then(|r| r.constants.get(u.dword as usize)).copied().unwrap_or(0),
+                RootType::Table => root.map_or(0, |r| {
+                    let samplers = crate::descriptor::visible_heap_of(r.table).is_some_and(|h| h.samplers);
+                    r.table.saturating_sub(heap_start(samplers)) as u32
+                }),
+                RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
+                _ => 0,
+            };
+        }
+        // Set 0: the root views, over imported title memory.
+        let set0_layout = compute.pipeline.layout.set_layouts.first().copied().or_else(|| crate::vk_heap::layouts(gpu).map(|l| l.empty));
+        let mut sets = Vec::new();
+        if let Some(layout) = set0_layout {
+            let layouts = [layout];
+            // SAFETY: the pool is ours; reset after the submission.
+            let Ok(set) = (unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) }) else {
+                self.memory = Some(memory);
+                self.bindings = Some(bindings);
+                return false;
+            };
+            let set = set[0];
+            let (_, root_bindings) = crate::vk_root::host_root(
+                &crate::vk_root::HostRootInput {
+                    user_data_dwords: host.user_data_dwords(),
+                    root_cbvs: &host.root_cbvs,
+                    root_srvs: &host.root_srvs,
+                    root_uavs: &host.root_uavs,
+                },
+                victory_shader::emit::USER_DATA_SPACE,
+                victory_shader::emit::ROOT_CBV_SPACE,
+                crate::vk_root::Visibility::All,
+            );
+            let mapped = crate::vk_root::map_bindings(&compute.pipeline.plan, &root_bindings);
+            let mut infos = Vec::new();
+            for m in &mapped {
+                let crate::vk_root::Place::Descriptor { set: 0, binding } = m.place else { continue };
+                let uniform = m.class == crate::vk_root::RangeKind::Cbv;
+                let address = roots.get(&m.register).map_or(0, |r| r.address);
+                let info = match memory.buffer(address, 16) {
+                    Some((b, offset, available)) => vk::DescriptorBufferInfo { buffer: b, offset, range: available.min(if uniform { 65536 } else { 1 << 30 }) },
+                    None if gpu.null_descriptors => vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE },
+                    None => continue,
+                };
+                infos.push((binding, uniform, info));
+            }
+            let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
+                .iter()
+                .map(|(binding, uniform, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*binding)
+                        .descriptor_type(if *uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            // SAFETY: a fresh set; the buffers are alive.
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+            sets.push(set);
+        }
+        sets.extend([bindings.resources, bindings.samplers]);
+        if let Some(statics) = &compute.pipeline.statics {
+            let layouts = [statics.layout];
+            // SAFETY: as above; immutable samplers need no writes.
+            if let Ok(set) = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts)) } {
+                sets.push(set[0]);
+            }
+        }
+        // SAFETY: recording; the pipeline, layout and sets match.
+        unsafe {
+            gpu.record_compute_dispatch(buffer, &compute.pipeline, &sets, &user, groups);
+        }
+        self.memory = Some(memory);
+        self.bindings = Some(bindings);
+        self.stats.dispatched += 1;
+        true
     }
 
     /// The image of `resource`, made if it has none; `None` for buffers and
@@ -188,6 +333,9 @@ impl Exec {
         let mut commands = gpu.create_command_context()?;
         let buffer = commands.buffer;
         let mut work = false;
+        let mut compute_pipeline = 0usize;
+        let mut roots: HashMap<u32, Root> = HashMap::new();
+        let mut heaps: Vec<usize> = Vec::new();
         for cmd in cmds {
             match cmd {
                 Cmd::ClearRtv { handle, color } => {
@@ -273,7 +421,26 @@ impl Exec {
                         device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&barrier));
                     }
                 }
-                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::Dispatch { .. } | Cmd::DispatchMesh { .. } => {
+                Cmd::Pipeline(p) => compute_pipeline = *p,
+                Cmd::Heaps(h) => heaps.clone_from(h),
+                Cmd::Constants { compute: true, slot, offset, values } => {
+                    let c = &mut roots.entry(*slot).or_default().constants;
+                    let end = *offset as usize + values.len();
+                    if c.len() < end {
+                        c.resize(end, 0);
+                    }
+                    c[*offset as usize..end].copy_from_slice(values);
+                }
+                Cmd::Table { compute: true, slot, handle } => roots.entry(*slot).or_default().table = *handle,
+                Cmd::View { compute: true, slot, address } => roots.entry(*slot).or_default().address = *address,
+                Cmd::Dispatch { x, y, z } => {
+                    if self.dispatch(buffer, compute_pipeline, &roots, &heaps, [*x, *y, *z]) {
+                        work = true;
+                    } else {
+                        self.stats.not_run += 1;
+                    }
+                }
+                Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
                     self.stats.not_run += 1;
                 }
                 _ => {}
@@ -284,6 +451,8 @@ impl Exec {
         if work {
             gpu.submit_command_buffers(&[buffer])?;
         }
+        // SAFETY: the submission was waited for: nothing uses the sets.
+        unsafe { device.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())? };
         self.stats.submissions += 1;
         if self.stats.submissions.is_power_of_two() {
             tracing::info!(
@@ -291,7 +460,9 @@ impl Exec {
                 images = self.images.len(),
                 clears = self.stats.clears,
                 copies = self.stats.copies,
+                dispatched = self.stats.dispatched,
                 not_run = self.stats.not_run,
+                imported_mib = self.memory.as_ref().map_or(0, |m| m.imported_bytes() >> 20),
                 clear_colors = ?self.stats.colors,
                 "Vulkan submissions (draws and dispatches are recorded, not run yet)"
             );
@@ -420,9 +591,140 @@ fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
 }
 
+impl Images for Exec {
+    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32) -> Option<vk::ImageView> {
+        let gpu = self.gpu;
+        let (handle, own_format, all_mips, depth, layers, own_aspect, ready) = {
+            let i = self.image(resource as This)?;
+            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready)
+        };
+        let format = if format == 0 { own_format } else { vk_resource::format(format).unwrap_or(own_format) };
+        let mip = mip.min(all_mips - 1);
+        let mips = mips.min(all_mips - mip).max(1);
+        let key = (ash::vk::Handle::as_raw(handle) as usize, format, mip, mips);
+        if let Some(&v) = self.views.get(&key) {
+            return Some(v);
+        }
+        let view_type = match (depth > 1, layers > 1) {
+            (true, _) => vk::ImageViewType::TYPE_3D,
+            (false, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+            _ => vk::ImageViewType::TYPE_2D,
+        };
+        // Depth and stencil images are read through their depth.
+        let aspect = if own_aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { own_aspect };
+        let info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(view_type)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(mips).layer_count(vk::REMAINING_ARRAY_LAYERS));
+        let needs_prepare = !ready;
+        // SAFETY: plain creation over our image.
+        let view = unsafe { gpu.device.create_image_view(&info, None) }.ok()?;
+        if needs_prepare {
+            // A texture read before anything wrote it: moved to GENERAL now.
+            if let Ok(mut c) = gpu.create_command_context()
+                && let Some(image) = self.images.get_mut(&resource)
+            {
+                Exec::prepare(&gpu.device, c.buffer, image);
+                // SAFETY: recording since creation.
+                if unsafe { c.end() }.is_ok() {
+                    let _ = gpu.submit_command_buffers(&[c.buffer]);
+                }
+            }
+        }
+        self.views.insert(key, view);
+        Some(view)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console program that writes 7 through a descriptor table, its
+    /// table's UAV a buffer of title memory in a shader-visible heap, run as
+    /// a recorded dispatch: the translator, dxil-spirv, the heap's slot
+    /// encoded from the title's view, the table's offset in the user data,
+    /// the buffer imported, and the card's 7s read in title memory.
+    #[test]
+    fn a_recorded_dispatch_writes_title_memory_through_the_heap() {
+        use victory_shader::emit::spirv::Api;
+        use victory_shader::native::{ComputeIo, NativeProgram, RootParam, StageIo};
+        use victory_shader::{Container, HwStage, ResourceType, RootType, UsedResource, io, ir, resource, structure};
+
+        let Some(gpu) = Gpu::headless() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let Ok(api) = Api::load() else {
+            eprintln!("no dxil-spirv; skipped");
+            return;
+        };
+        let mut exec = Exec::new(gpu);
+        if exec.memory.is_none() || exec.bindings.is_none() {
+            eprintln!("no host import or heap sets; skipped");
+            return;
+        }
+        // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0; v_mov_b32 v1, 7;
+        // v_lshlrev_b32 v3, 2, v0; buffer_store_dword v1, v3, s[8:11], 0 offen; s_endpgm
+        let words = [0xBE81_0380u32, 0xF408_0200, 0xFA00_0000, 0x7E02_0287, 0x3406_0082, 0xE070_1000, 0x8002_0103, 0xBF81_0000];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mut container = b"DXBC".to_vec();
+        container.extend([0u8; 16]);
+        container.extend(1u32.to_le_bytes());
+        container.extend(32u32.to_le_bytes());
+        container.extend(0u32.to_le_bytes());
+        let c = Container::parse(&container).unwrap();
+        let shader = std::sync::Arc::new(victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap());
+        // SAFETY: a plain query.
+        let limits = unsafe { gpu.instance.get_physical_device_properties(gpu.physical_device) }.limits;
+        let made = gpu
+            .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, crate::vk_heap::layouts(gpu))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let pipeline = 0x5eed_0001usize;
+        crate::vk_title::register(pipeline, crate::vk_title::Compute { pipeline: made, host: shader.clone() });
+
+        // The UAV: 64 words of title memory, raw, in slot 3 of a visible heap.
+        let buffer = crate::resource::test_buffer(4096);
+        let heap = crate::descriptor::test_visible_heap(16);
+        let heap_start = crate::descriptor::visible_heap(heap as usize).unwrap().start;
+        let slot = heap_start + 3 * 32;
+        // R32_TYPELESS, buffer, first 0, 64 elements, stride 0, no counter, raw.
+        let desc: [u32; 10] = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
+        crate::descriptor::create_uav(std::ptr::null(), buffer, std::ptr::null(), &desc, slot);
+
+        exec.run(&[
+            Cmd::Heaps(vec![heap as usize]),
+            Cmd::Pipeline(pipeline),
+            Cmd::Table { compute: true, slot: 0, handle: slot },
+            Cmd::Dispatch { x: 1, y: 1, z: 1 },
+        ])
+        .unwrap();
+        assert_eq!(exec.stats.dispatched, 1);
+        let (data, _) = crate::resource::buffer_bytes(buffer).unwrap();
+        // SAFETY: the buffer's first 64 words; the card is done (waited for).
+        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        assert_eq!(written, vec![7; 64]);
+    }
 
     /// A title render target, cleared through a recorded
     /// `ClearRenderTargetView` on a real device, reads back the colour.

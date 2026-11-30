@@ -37,6 +37,7 @@ pub mod root;
 pub mod signature;
 pub mod timeline;
 pub mod vk;
+mod vk_bind;
 mod vk_exec;
 pub mod vk_gpu;
 pub mod vk_graphics;

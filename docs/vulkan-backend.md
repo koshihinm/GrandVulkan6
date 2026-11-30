@@ -17,8 +17,11 @@ The log says:
   whether the bindless descriptor features are there (`bindless=true`).
 - `host swap chain ready`: the window's swap chain.
 - `Vulkan submissions`: what the title's submissions did on the card (clears,
-  copies, the clear colours seen), and how many draws and dispatches were
-  recorded but not run yet.
+  copies, dispatches run, title memory imported, the clear colours seen), and
+  how many draws and dispatches were recorded but not run (yet).
+- `a title descriptor heap taken into the Vulkan heap sets`: a heap encoded whole
+  the first time it is bound, with how long that took.
+- `VICTORY_VK_DISPATCH=0` leaves the title's dispatches out (if they misbehave).
 - `the presented picture`: whether the texture the title presents has a Vulkan
   image (its size and format); with one, the window shows it.
 - `Vulkan pipelines (of those the title bound)`: as the title binds pipelines, how
@@ -63,6 +66,8 @@ to `dxil-spirv-c-shared.dll`, or name it in `VICTORY_DXIL_SPIRV`.
 | `victory-gpu/src/vk_heap.rs` | the title's view and sampler heaps as update-after-bind sets (one array per descriptor type), at sets 1 and 2 of every pipeline layout; the converter maps heap accesses there |
 | `victory-gpu/src/record.rs` | each list call kept as a command, in order, until the list is reset |
 | `victory-gpu/src/vk_exec.rs` | each `ExecuteCommandLists` as a Vulkan command buffer: title textures as images (in `GENERAL`), clears, texture copies, barriers; the presented texture's image for the window |
+| `victory-gpu/src/vk_import.rs` | title memory imported as Vulkan buffers (`VK_EXT_external_memory_host`): the card reads and writes the title's bytes in place |
+| `victory-gpu/src/vk_bind.rs` | the title's shader-visible heaps as the Vulkan heap sets: null by default (`VK_EXT_robustness2`), each slot the title writes encoded from its view (constant buffers and buffer views over imported memory, texture views of the images, samplers) |
 | `victory-gpu/src/vk_title.rs` | the title's pipelines, at their first bind, translated, converted and made on a worker thread; the tally in the log |
 
 ## Tests

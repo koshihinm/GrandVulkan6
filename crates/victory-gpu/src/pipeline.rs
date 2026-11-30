@@ -163,7 +163,7 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
-    crate::vk_title::bound(&p.shaders);
+    crate::vk_title::bound(this as usize, &p.shaders);
 }
 
 /// The stage's container, if it has one.

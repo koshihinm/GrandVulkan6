@@ -163,6 +163,21 @@ fn view_count(limits: &vk::PhysicalDeviceDescriptorIndexingProperties<'_>) -> u3
     .unwrap_or(0)
 }
 
+/// The heaps' layouts of the host's device, made once; `None` without the
+/// descriptor indexing features.
+pub fn layouts(gpu: &'static Gpu) -> Option<&'static HeapLayouts> {
+    static LAYOUTS: std::sync::OnceLock<Option<HeapLayouts>> = std::sync::OnceLock::new();
+    LAYOUTS
+        .get_or_init(|| match gpu.create_heap_layouts() {
+            Ok(layouts) => layouts,
+            Err(e) => {
+                tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
+                None
+            }
+        })
+        .as_ref()
+}
+
 impl Gpu {
     /// `samplers` as Vulkan samplers in an immutable-sampler set layout.
     pub fn create_static_samplers(&self, samplers: &[StaticSampler]) -> Result<StaticSamplers, vk::Result> {

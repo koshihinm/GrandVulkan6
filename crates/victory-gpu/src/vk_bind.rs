@@ -1,0 +1,405 @@
+//! The title's shader-visible descriptor heaps as the Vulkan heap sets
+//! (`vk_heap`): slot `i` of the view heap is element `i` of each array of the
+//! resource set (the shader picks the array by how it reads the slot), slot
+//! `i` of the sampler heap element `i` of the sampler set.
+//!
+//! Every slot starts as a null descriptor (reads give zeros:
+//! `VK_EXT_robustness2`), samplers as a plain linear sampler. A slot the
+//! title wrote is encoded from its record (`crate::descriptor::view`): a
+//! constant buffer view as a uniform buffer over imported title memory
+//! (`vk_import`), a buffer view as a storage buffer over the buffer's
+//! memory, a texture view as an image view of the texture's image
+//! (`vk_exec`), a sampler as a Vulkan sampler. A heap is looked at whole
+//! the first time it is bound; after that, only the slots written since.
+//!
+//! shortcuts: typed buffer views (texel buffers), views of textures placed
+//! in title memory without a resource object, and the console's own
+//! sampler descriptions stay null or plain; one view heap and one sampler
+//! heap at a time (binding another looks at it whole again).
+
+use std::collections::HashMap;
+
+use ash::vk;
+use victory_shader::emit::spirv::HeapSlot;
+
+use crate::descriptor::{View, VisibleHeap};
+use crate::vk_gpu::Gpu;
+use crate::vk_heap::HeapLayouts;
+use crate::vk_import::TitleMemory;
+
+/// Slots written per `vkUpdateDescriptorSets` call.
+const BATCH: usize = 4096;
+
+/// What a texture view needs of its image (`vk_exec` answers).
+pub(crate) trait Images {
+    /// An image view of the texture `resource` as `format` (`DXGI_FORMAT`,
+    /// 0: the resource's own) from `mip`, `mips` levels; `None` if it has
+    /// no image.
+    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32) -> Option<vk::ImageView>;
+}
+
+pub(crate) struct Bindings {
+    gpu: &'static Gpu,
+    pool: vk::DescriptorPool,
+    pub(crate) resources: vk::DescriptorSet,
+    pub(crate) samplers: vk::DescriptorSet,
+    views: u32,
+    sampler_count: u32,
+    default_sampler: vk::Sampler,
+    /// Samplers made from the title's descriptions.
+    made_samplers: HashMap<[u32; 13], vk::Sampler>,
+    /// The heaps the sets hold now.
+    view_heap: Option<VisibleHeap>,
+    sampler_heap: Option<VisibleHeap>,
+    /// Slots encoded since the start, for the log.
+    pub(crate) encoded: u64,
+}
+
+impl Bindings {
+    pub(crate) fn new(gpu: &'static Gpu, layouts: &HeapLayouts) -> Result<Bindings, vk::Result> {
+        let device = &gpu.device;
+        let mut sizes: Vec<vk::DescriptorPoolSize> = HeapSlot::ALL
+            .iter()
+            .map(|&slot| vk::DescriptorPoolSize { ty: crate::vk_heap::descriptor_type(slot), descriptor_count: layouts.views })
+            .collect();
+        sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: layouts.sampler_count });
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(2)
+            .pool_sizes(&sizes);
+        // SAFETY: plain creation.
+        let pool = unsafe { device.create_descriptor_pool(&info, None)? };
+        let set_layouts = [layouts.resources, layouts.samplers];
+        // SAFETY: the pool has room for both.
+        let sets = match unsafe {
+            device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts))
+        } {
+            Ok(sets) => sets,
+            Err(e) => {
+                unsafe { device.destroy_descriptor_pool(pool, None) };
+                return Err(e);
+            }
+        };
+        let info = vk::SamplerCreateInfo::default()
+            .min_filter(vk::Filter::LINEAR)
+            .mag_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .max_lod(vk::LOD_CLAMP_NONE);
+        // SAFETY: plain creation.
+        let default_sampler = unsafe { device.create_sampler(&info, None)? };
+        Ok(Bindings {
+            gpu,
+            pool,
+            resources: sets[0],
+            samplers: sets[1],
+            views: layouts.views,
+            sampler_count: layouts.sampler_count,
+            default_sampler,
+            made_samplers: HashMap::new(),
+            view_heap: None,
+            sampler_heap: None,
+            encoded: 0,
+        })
+    }
+
+    /// Makes the sets hold the heaps `bound` (the title's heap objects),
+    /// encoding what was written since the last call.
+    pub(crate) fn update(&mut self, bound: &[usize], memory: &mut TitleMemory, images: &mut dyn Images) {
+        let written = crate::descriptor::take_written();
+        for &object in bound {
+            let Some(heap) = crate::descriptor::visible_heap(object) else { continue };
+            let current = if heap.samplers { self.sampler_heap } else { self.view_heap };
+            if current.map(|h| h.object) != Some(object) {
+                self.whole(heap, memory, images);
+            }
+        }
+        let Some(runs) = written else {
+            // Too many writes to list: every slot again.
+            for heap in [self.view_heap, self.sampler_heap].into_iter().flatten() {
+                self.whole(heap, memory, images);
+            }
+            return;
+        };
+        let mut views = Vec::new();
+        let mut samplers = Vec::new();
+        for (at, count) in runs {
+            for heap in [self.view_heap, self.sampler_heap].into_iter().flatten() {
+                let step = if heap.samplers { 16 } else { 32 };
+                let end = heap.start + u64::from(heap.count) * step;
+                if at < heap.start || at >= end {
+                    continue;
+                }
+                let first = ((at - heap.start) / step) as u32;
+                let last = (first + count).min(heap.count);
+                for i in first..last {
+                    if heap.samplers { samplers.push(i) } else { views.push(i) }
+                }
+            }
+        }
+        if let Some(heap) = self.view_heap {
+            self.encode(heap, views.into_iter(), memory, images);
+        }
+        if let Some(heap) = self.sampler_heap {
+            self.encode(heap, samplers.into_iter(), memory, images);
+        }
+    }
+
+    /// Takes `heap` into its set: every slot null (or the plain sampler),
+    /// then every slot the title wrote.
+    fn whole(&mut self, heap: VisibleHeap, memory: &mut TitleMemory, images: &mut dyn Images) {
+        let started = std::time::Instant::now();
+        if heap.samplers {
+            self.sampler_heap = Some(heap);
+        } else {
+            self.view_heap = Some(heap);
+        }
+        let count = heap.count.min(if heap.samplers { self.sampler_count } else { self.views });
+        self.encode(heap, 0..count, memory, images);
+        tracing::info!(
+            slots = count,
+            samplers = heap.samplers,
+            ms = started.elapsed().as_millis() as u64,
+            "a title descriptor heap taken into the Vulkan heap sets"
+        );
+    }
+
+    /// Encodes `slots` of `heap` from their records.
+    fn encode(&mut self, heap: VisibleHeap, slots: impl Iterator<Item = u32>, memory: &mut TitleMemory, images: &mut dyn Images) {
+        let limit = if heap.samplers { self.sampler_count } else { self.views };
+        let before = self.encoded;
+        let mut pending: Vec<(u32, Encoded)> = Vec::with_capacity(BATCH);
+        for i in slots.filter(|&i| i < limit) {
+            let step = if heap.samplers { 16 } else { 32 };
+            let view = crate::descriptor::view(heap.start + u64::from(i) * step);
+            let encoded = if heap.samplers {
+                Encoded::Sampler(self.sampler(view.as_ref()))
+            } else {
+                self.resource(view.as_ref(), memory, images)
+            };
+            pending.push((i, encoded));
+            self.encoded += 1;
+            if pending.len() == BATCH {
+                self.write(&pending);
+                pending.clear();
+            }
+        }
+        self.write(&pending);
+        let _ = before;
+    }
+
+    fn sampler(&mut self, view: Option<&View>) -> vk::Sampler {
+        let Some(View::Sampler(words)) = view else { return self.default_sampler };
+        if let Some(&s) = self.made_samplers.get(words) {
+            return s;
+        }
+        let f = |k: usize| f32::from_bits(words[k]);
+        let s = victory_shader::emit::StaticSampler {
+            filter: words[0],
+            address: [words[1], words[2], words[3]],
+            mip_lod_bias: f(4),
+            max_anisotropy: words[5],
+            comparison: words[6],
+            // Border colours are given as floats here; opaque black or white
+            // when they are those, else transparent black.
+            border: match (f(10), f(7)) {
+                (a, c) if a >= 1.0 && c >= 1.0 => 2,
+                (a, _) if a >= 1.0 => 1,
+                _ => 0,
+            },
+            min_lod: f(11),
+            max_lod: f(12),
+        };
+        // SAFETY: a plain description.
+        match unsafe { self.gpu.device.create_sampler(&crate::vk_heap::sampler_info(&s), None) } {
+            Ok(made) => {
+                self.made_samplers.insert(*words, made);
+                made
+            }
+            Err(_) => self.default_sampler,
+        }
+    }
+
+    fn resource(&mut self, view: Option<&View>, memory: &mut TitleMemory, images: &mut dyn Images) -> Encoded {
+        let limits = &self.limits();
+        match view {
+            Some(View::Constant(address, size)) => {
+                let size = u64::from(*size).max(16);
+                match memory.buffer(*address, size) {
+                    Some((buffer, offset, available)) if offset % limits.0 == 0 => {
+                        Encoded::Buffer(HeapSlot::UniformBuffer, buffer, offset, size.min(available).min(limits.2))
+                    }
+                    _ => Encoded::Null,
+                }
+            }
+            Some(View::Shader(resource, desc)) => self.view_of(*resource, desc.as_ref(), false, memory, images),
+            Some(View::Unordered(resource, _, desc)) => self.view_of(*resource, desc.as_ref(), true, memory, images),
+            Some(View::Placed(_, resource_desc, desc)) if resource_desc[0] == 1 => {
+                // A buffer in title memory: from its address, to the end of
+                // the view (raw elements of four bytes by default).
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let size = u64::from(resource_desc[2]) | u64::from(resource_desc[3]) << 32;
+                match memory.buffer(address, size) {
+                    Some((buffer, offset, available)) if offset % limits.1 == 0 => {
+                        Encoded::Buffer(HeapSlot::StorageBuffer, buffer, offset, size.max(4).min(available).min(limits.3))
+                    }
+                    _ => Encoded::Null,
+                }
+            }
+            _ => Encoded::Null,
+        }
+    }
+
+    /// A shader or unordered view of `resource` with the view description
+    /// `desc` (`D3D12_SHADER_RESOURCE_VIEW_DESC` /
+    /// `D3D12_UNORDERED_ACCESS_VIEW_DESC` words).
+    fn view_of(&mut self, resource: usize, desc: Option<&[u32; 10]>, unordered: bool, memory: &mut TitleMemory, images: &mut dyn Images) -> Encoded {
+        let limits = self.limits();
+        let Some(r) = crate::resource::describe(resource as crate::object::This) else { return Encoded::Null };
+        if r.dimension == 1 {
+            let Some((data, len)) = crate::resource::buffer_bytes(resource as crate::object::This) else { return Encoded::Null };
+            // The buffer view: first element, element count, stride, flags
+            // (words 4-8 for shader views, 2-8 for unordered ones).
+            let (first, count, stride, flags) = match (desc, unordered) {
+                (Some(d), false) => (u64::from(d[4]) | u64::from(d[5]) << 32, d[6], d[7], d[8]),
+                (Some(d), true) => (u64::from(d[2]) | u64::from(d[3]) << 32, d[4], d[5], d[8]),
+                (None, _) => (0, (len / 4) as u32, 4, 1),
+            };
+            let element = if stride > 0 {
+                u64::from(stride)
+            } else if flags & 1 != 0 {
+                4
+            } else {
+                crate::resource::element(desc.map_or(0, |d| d[0])).map_or(4, |(bytes, _)| bytes)
+            };
+            let start = data as u64 + first * element;
+            let size = (u64::from(count) * element).max(4);
+            return match memory.buffer(start, size) {
+                Some((buffer, offset, available)) if offset % limits.1 == 0 => {
+                    Encoded::Buffer(HeapSlot::StorageBuffer, buffer, offset, size.min(available).min(limits.3))
+                }
+                _ => Encoded::Null,
+            };
+        }
+        // A texture: format, then (shader views) the most detailed mip and
+        // the mip count, (unordered views) the mip slice.
+        let (format, mip, mips) = match (desc, unordered) {
+            (Some(d), false) => (d[0], d[4], d[5]),
+            (Some(d), true) => (d[0], d[2], 1),
+            (None, _) => (0, 0, u32::MAX),
+        };
+        match images.view_of(resource, format, mip, mips) {
+            Some(view) => Encoded::Image(if unordered { HeapSlot::StorageImage } else { HeapSlot::SampledImage }, view),
+            None => Encoded::Null,
+        }
+    }
+
+    /// Uniform and storage offset alignments, uniform and storage ranges.
+    fn limits(&self) -> (u64, u64, u64, u64) {
+        // SAFETY: a plain query.
+        let l = unsafe { self.gpu.instance.get_physical_device_properties(self.gpu.physical_device) }.limits;
+        (
+            l.min_uniform_buffer_offset_alignment.max(1),
+            l.min_storage_buffer_offset_alignment.max(1),
+            u64::from(l.max_uniform_buffer_range),
+            u64::from(l.max_storage_buffer_range),
+        )
+    }
+
+    /// Writes `slots`: each slot's own kind in its array, null in the others.
+    fn write(&self, slots: &[(u32, Encoded)]) {
+        if slots.is_empty() {
+            return;
+        }
+        let null = self.gpu.null_descriptors;
+        let mut buffers: Vec<vk::DescriptorBufferInfo> = Vec::new();
+        let mut images: Vec<vk::DescriptorImageInfo> = Vec::new();
+        let mut texels: Vec<vk::BufferView> = Vec::new();
+        // (slot, array, which list, index in it)
+        let mut plan: Vec<(u32, HeapSlot, u8, usize)> = Vec::new();
+        for &(i, ref e) in slots {
+            if let Encoded::Sampler(s) = e {
+                images.push(vk::DescriptorImageInfo::default().sampler(*s));
+                plan.push((i, HeapSlot::SampledImage, 3, images.len() - 1));
+                continue;
+            }
+            for slot in HeapSlot::ALL {
+                match (e, slot) {
+                    (Encoded::Buffer(kind, buffer, offset, range), _) if *kind == slot => {
+                        buffers.push(vk::DescriptorBufferInfo { buffer: *buffer, offset: *offset, range: *range });
+                        plan.push((i, slot, 0, buffers.len() - 1));
+                    }
+                    (Encoded::Image(kind, view), _) if *kind == slot => {
+                        images.push(vk::DescriptorImageInfo::default().image_view(*view).image_layout(vk::ImageLayout::GENERAL));
+                        plan.push((i, slot, 1, images.len() - 1));
+                    }
+                    _ if null => match slot {
+                        HeapSlot::StorageBuffer | HeapSlot::UniformBuffer => {
+                            buffers.push(vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE });
+                            plan.push((i, slot, 0, buffers.len() - 1));
+                        }
+                        HeapSlot::SampledImage | HeapSlot::StorageImage => {
+                            images.push(vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL));
+                            plan.push((i, slot, 1, images.len() - 1));
+                        }
+                        HeapSlot::UniformTexelBuffer | HeapSlot::StorageTexelBuffer => {
+                            texels.push(vk::BufferView::null());
+                            plan.push((i, slot, 2, texels.len() - 1));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = plan
+            .iter()
+            .map(|&(i, slot, list, k)| {
+                let w = vk::WriteDescriptorSet::default().dst_array_element(i).descriptor_count(1);
+                match list {
+                    0 => w
+                        .dst_set(self.resources)
+                        .dst_binding(slot as u32)
+                        .descriptor_type(crate::vk_heap::descriptor_type(slot))
+                        .buffer_info(std::slice::from_ref(&buffers[k])),
+                    1 => w
+                        .dst_set(self.resources)
+                        .dst_binding(slot as u32)
+                        .descriptor_type(crate::vk_heap::descriptor_type(slot))
+                        .image_info(std::slice::from_ref(&images[k])),
+                    2 => w
+                        .dst_set(self.resources)
+                        .dst_binding(slot as u32)
+                        .descriptor_type(crate::vk_heap::descriptor_type(slot))
+                        .texel_buffer_view(std::slice::from_ref(&texels[k])),
+                    _ => w
+                        .dst_set(self.samplers)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(&images[k])),
+                }
+            })
+            .collect();
+        // SAFETY: the sets are update-after-bind; what they name is alive.
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+    }
+}
+
+impl Drop for Bindings {
+    fn drop(&mut self) {
+        // SAFETY: the owner waited for the card.
+        unsafe {
+            self.gpu.device.destroy_descriptor_pool(self.pool, None);
+            self.gpu.device.destroy_sampler(self.default_sampler, None);
+            for &s in self.made_samplers.values() {
+                self.gpu.device.destroy_sampler(s, None);
+            }
+        }
+    }
+}
+
+/// One slot's descriptor.
+enum Encoded {
+    Null,
+    Buffer(HeapSlot, vk::Buffer, u64, u64),
+    Image(HeapSlot, vk::ImageView),
+    Sampler(vk::Sampler),
+}

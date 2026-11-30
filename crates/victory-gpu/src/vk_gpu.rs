@@ -33,6 +33,10 @@ pub struct Gpu {
     /// Whether `VK_EXT_external_memory_host` was enabled: title memory
     /// imported as device memory (`vk_import`).
     pub host_import: bool,
+    /// Whether `VK_EXT_robustness2` was enabled with null descriptors and
+    /// bounds-checked buffer access: a shader reading a descriptor slot the
+    /// title never wrote reads zeros instead of faulting the card.
+    pub null_descriptors: bool,
 }
 
 // SAFETY: Vulkan handles are plain values and the dispatch tables are
@@ -166,6 +170,13 @@ impl Gpu {
             .map_err(|e| GpuError::Vk("vkEnumerateDeviceExtensionProperties", e))?;
         let swapchain = want_swapchain && has(&available, ash::khr::swapchain::NAME);
         let host_import = has(&available, ash::ext::external_memory_host::NAME);
+        let mut offered_robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let null_descriptors = has(&available, ash::ext::robustness2::NAME) && {
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut offered_robust);
+            // SAFETY: a plain query; the chain lives through the call.
+            unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+            offered_robust.null_descriptor == vk::TRUE && offered_robust.robust_buffer_access2 == vk::TRUE
+        };
         let mut extensions: Vec<*const c_char> = Vec::new();
         if swapchain {
             extensions.push(ash::khr::swapchain::NAME.as_ptr());
@@ -173,6 +184,14 @@ impl Gpu {
         if host_import {
             extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if null_descriptors {
+            extensions.push(ash::ext::robustness2::NAME.as_ptr());
+        }
+        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .null_descriptor(null_descriptors)
+            .robust_buffer_access2(null_descriptors);
+        // robustBufferAccess2 needs robustBufferAccess.
+        let base_features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(null_descriptors);
 
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
         if descriptor_indexing {
@@ -196,14 +215,16 @@ impl Gpu {
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
+            .enabled_features(&base_features)
             .push_next(&mut indexing)
-            .push_next(&mut enabled_13);
+            .push_next(&mut enabled_13)
+            .push_next(&mut robust);
         // SAFETY: the description and what it points to live through the call.
         let device =
             unsafe { instance.create_device(physical_device, &info, None) }.map_err(|e| GpuError::Vk("vkCreateDevice", e))?;
         // SAFETY: the family and index were asked for at creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import })
+        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import, null_descriptors })
     }
 
     /// Bytes of the device's own memory (the largest device-local heap).
