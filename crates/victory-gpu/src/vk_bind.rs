@@ -68,9 +68,12 @@ pub(crate) struct Bindings {
     /// The view heap's slots that name each resource (by its object), for
     /// encoding them again when its image is replaced.
     by_resource: HashMap<usize, std::collections::HashSet<u32>>,
-    /// The bytes of the slots [`Bindings::refresh`] looked at, as last
-    /// encoded: (samplers, slot) to the slot's descriptor bytes.
-    raw: HashMap<(bool, u32), [u8; 32]>,
+    /// The bytes each slot was last encoded from, as [`Bindings::refresh`]
+    /// and [`Bindings::sweep`] see them: the view heap's (32 a slot), the
+    /// sampler heap's (16 a slot).
+    raw: [Vec<u8>; 2],
+    /// Where [`Bindings::sweep`] goes on from, in the view heap.
+    sweep_at: u32,
 }
 
 impl Bindings {
@@ -129,7 +132,8 @@ impl Bindings {
             filled: Vec::new(),
             strides,
             by_resource: HashMap::new(),
-            raw: HashMap::new(),
+            raw: [Vec::new(), Vec::new()],
+            sweep_at: 0,
         })
     }
 
@@ -202,6 +206,14 @@ impl Bindings {
         }
         let limit = if heap.samplers { self.sampler_count } else { self.views };
         let count = heap.count.min(self.usable(heap.samplers));
+        // The bytes the slots are encoded from now (what refreshes compare to).
+        let step = if heap.samplers { 16 } else { 32 };
+        let raw = &mut self.raw[usize::from(heap.samplers)];
+        raw.clear();
+        raw.resize(count as usize * step, 0);
+        if !crate::memory::read_into(heap.start as *const u8, raw) {
+            raw.clear();
+        }
         self.encode(heap, 0..count, memory, images);
         // The arrays' elements past the heap's slots: null (or the plain
         // sampler), so no index a shader computes reads an unwritten one.
@@ -260,20 +272,49 @@ impl Bindings {
         let Some(heap) = (if samplers { self.sampler_heap } else { self.view_heap }) else { return };
         let step = if samplers { 16 } else { 32 };
         let end = first.saturating_add(count).min(heap.count).min(self.usable(samplers));
+        if first >= end {
+            return;
+        }
+        // The window's bytes, read at once.
+        let mut now = vec![0u8; (end - first) as usize * step];
+        if !crate::memory::read_into((heap.start + u64::from(first) * step as u64) as *const u8, &mut now) {
+            return;
+        }
+        let raw = &mut self.raw[usize::from(samplers)];
+        let need = end as usize * step;
+        if raw.len() < need {
+            raw.resize(need, 0);
+        }
         let mut changed = Vec::new();
-        for i in first..end {
-            let mut raw = [0u8; 32];
-            if !crate::memory::read_into((heap.start + u64::from(i) * step) as *const u8, &mut raw[..step as usize]) {
-                continue;
-            }
-            if self.raw.get(&(samplers, i)) != Some(&raw) {
-                self.raw.insert((samplers, i), raw);
-                changed.push(i);
+        for (k, bytes) in now.chunks_exact(step).enumerate() {
+            let at = (first as usize + k) * step;
+            if raw[at..at + step] != *bytes {
+                raw[at..at + step].copy_from_slice(bytes);
+                changed.push(first + k as u32);
             }
         }
         if !changed.is_empty() {
             self.refreshed += changed.len() as u64;
             self.encode(heap, changed.into_iter(), memory, images);
+        }
+    }
+
+    /// Looks at the next `slots` slots of the view heap (and the whole
+    /// sampler heap), as [`Bindings::refresh`] does, going round the heap
+    /// call by call: slots shaders reach by an index they compute (no table
+    /// names them) and the title fills as plain memory.
+    pub(crate) fn sweep(&mut self, slots: u32, memory: &mut TitleMemory, images: &mut dyn Images) {
+        if let Some(heap) = self.view_heap {
+            let count = heap.count.min(self.usable(false));
+            if self.sweep_at >= count {
+                self.sweep_at = 0;
+            }
+            let first = self.sweep_at;
+            self.sweep_at = first.saturating_add(slots);
+            self.refresh(false, first, slots, memory, images);
+        }
+        if let Some(heap) = self.sampler_heap {
+            self.refresh(true, 0, heap.count, memory, images);
         }
     }
 

@@ -1047,6 +1047,12 @@ impl Exec {
 
     fn run(&mut self, cmds: &[Cmd]) -> Result<(), vk::Result> {
         self.relook();
+        // A slice of the view heap looked at again, every submission.
+        if let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) {
+            bindings.sweep(SWEEP_SLOTS, &mut memory, self);
+            self.memory = Some(memory);
+            self.bindings = Some(bindings);
+        }
         let gpu = self.gpu;
         let device = &gpu.device;
         let mut commands = gpu.create_command_context()?;
@@ -1544,6 +1550,10 @@ fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
 }
 
+/// View heap slots looked at again per submission (the whole heap of a
+/// million slots every 16 submissions).
+const SWEEP_SLOTS: u32 = 1 << 16;
+
 /// Slots from a descriptor table's start looked at before a draw or
 /// dispatch that reads the table (the tables' lengths are not known here).
 const TABLE_WINDOW: u32 = 64;
@@ -2029,6 +2039,16 @@ mod tests {
         // SAFETY: as above.
         let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
         assert_eq!(written, vec![7; 64]);
+
+        // Copied into slot 9, which no table points at: the sweep sees it.
+        // SAFETY: both slots lie in the heap.
+        unsafe { std::ptr::copy_nonoverlapping(slot as *const u8, (heap_start + 9 * 32) as *mut u8, 32) };
+        let (mut memory, mut bindings) = (exec.memory.take().unwrap(), exec.bindings.take().unwrap());
+        let before = bindings.refreshed;
+        bindings.sweep(SWEEP_SLOTS, &mut memory, &mut exec);
+        assert_eq!(bindings.refreshed, before + 1);
+        exec.memory = Some(memory);
+        exec.bindings = Some(bindings);
     }
 
     /// The translated program of `stage` with `io` that only ends (`s_endpgm`).
