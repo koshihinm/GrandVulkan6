@@ -641,8 +641,17 @@ extern "system" fn execute_indirect(
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let _ = (this, count_offset);
+    let count_address = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // One draw, indexed draw, dispatch or mesh dispatch a record (their
+    // arguments laid out as Vulkan's indirect commands are): run on the card.
+    if let ([[kind @ (0 | 1 | 2 | 10), ..]], Some(address)) = (args, address) {
+        crate::record::record(
+            this,
+            crate::record::Cmd::Indirect { kind: *kind, address, stride, max, count: count_address },
+        );
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

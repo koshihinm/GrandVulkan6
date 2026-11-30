@@ -131,6 +131,9 @@ enum Call {
     Mesh { x: u32 },
     /// Groups: the dword at this title address.
     MeshIndirect { address: u64 },
+    /// `ExecuteIndirect`: records of a draw (`kind` 0), indexed draw (1) or
+    /// mesh dispatch (10) in title memory, and the count's address.
+    Indirect { kind: u32, address: u64, stride: u32, max: u32, count: Option<u64> },
 }
 
 /// The render scope open in a command buffer: its targets.
@@ -574,7 +577,7 @@ impl Exec {
             return false;
         }
         let Some(g) = crate::vk_title::graphics(pipeline) else { return false };
-        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. } | Call::MeshIndirect { .. }) {
+        if skipped(&g.hash) || g.mesh != matches!(call, Call::Mesh { .. } | Call::MeshIndirect { .. } | Call::Indirect { kind: 10, .. }) {
             return false;
         }
         let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
@@ -704,8 +707,25 @@ impl Exec {
                 None => area,
             })
             .collect();
+        // Indirect: the records' title memory (as many as fit) and the count's.
+        let mut records = None;
+        if let Call::Indirect { address, stride, max, count, .. } = call {
+            let found = memory.buffer(address, u64::from(stride) * u64::from(max)).filter(|(_, offset, _)| offset.is_multiple_of(4));
+            let counted = count.map(|c| memory.buffer(c, 4).filter(|(_, offset, _)| offset.is_multiple_of(4)));
+            match (found, counted) {
+                (Some((b, offset, available)), None) => records = Some((b, offset, (available / u64::from(stride.max(1))).min(u64::from(max)) as u32, stride, None)),
+                (Some((b, offset, available)), Some(Some((cb, coffset, _)))) => {
+                    records = Some((b, offset, (available / u64::from(stride.max(1))).min(u64::from(max)) as u32, stride, Some((cb, coffset))));
+                }
+                _ => {
+                    self.memory = Some(memory);
+                    self.bindings = Some(bindings);
+                    return false;
+                }
+            }
+        }
         let mut index = None;
-        if let Call::Indexed { .. } = call {
+        if matches!(call, Call::Indexed { .. } | Call::Indirect { kind: 1, .. }) {
             let (address, size, format) = st.index;
             let (kind, bytes) = if format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
             match memory.buffer(address, u64::from(size)) {
@@ -792,6 +812,36 @@ impl Exec {
                         mesh.cmd_draw_mesh_tasks_indirect(buffer, b, offset, 1, 12);
                     }
                 }
+                Call::Indirect { kind, .. } => {
+                    if let Some((b, offset, max, stride, count)) = records {
+                        match (kind, count) {
+                            (0, None) => device.cmd_draw_indirect(buffer, b, offset, max, stride),
+                            (0, Some((cb, co))) => device.cmd_draw_indirect_count(buffer, b, offset, cb, co, max, stride),
+                            (1, None) => {
+                                if let Some((ib, io, kind)) = index {
+                                    device.cmd_bind_index_buffer(buffer, ib, io, kind);
+                                    device.cmd_draw_indexed_indirect(buffer, b, offset, max, stride);
+                                }
+                            }
+                            (1, Some((cb, co))) => {
+                                if let Some((ib, io, kind)) = index {
+                                    device.cmd_bind_index_buffer(buffer, ib, io, kind);
+                                    device.cmd_draw_indexed_indirect_count(buffer, b, offset, cb, co, max, stride);
+                                }
+                            }
+                            (_, None) => {
+                                if let Some(mesh) = &self.mesh {
+                                    mesh.cmd_draw_mesh_tasks_indirect(buffer, b, offset, max, stride);
+                                }
+                            }
+                            (_, Some((cb, co))) => {
+                                if let Some(mesh) = &self.mesh {
+                                    mesh.cmd_draw_mesh_tasks_indirect_count(buffer, b, offset, cb, co, max, stride);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         self.memory = Some(memory);
@@ -863,7 +913,15 @@ impl Exec {
     /// Records a dispatch of the title's compute `pipeline` with the root
     /// arguments `roots` and the heaps `heaps`; `false` if it cannot run yet
     /// (no Vulkan pipeline, no imported memory or heap sets).
-    fn dispatch(&mut self, buffer: vk::CommandBuffer, pipeline: usize, roots: &HashMap<u32, Root>, heaps: &[usize], groups: [u32; 3]) -> bool {
+    fn dispatch(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        pipeline: usize,
+        roots: &HashMap<u32, Root>,
+        heaps: &[usize],
+        groups: [u32; 3],
+        indirect: Option<(u64, u32, u32)>,
+    ) -> bool {
         use victory_shader::RootType;
         static OFF: OnceLock<bool> = OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("VICTORY_VK_DISPATCH").is_some_and(|v| v == "0")) {
@@ -911,9 +969,34 @@ impl Exec {
                 sets.push(set[0]);
             }
         }
-        // SAFETY: recording; the pipeline, layout and sets match.
+        // Indirect: the records' title memory, and how many fit in it.
+        let records = match indirect {
+            Some((address, stride, max)) => {
+                let want = u64::from(stride) * u64::from(max);
+                match memory.buffer(address, want) {
+                    Some((b, offset, available)) if offset.is_multiple_of(4) && stride >= 12 => {
+                        Some((b, offset, (available / u64::from(stride)).min(u64::from(max)) as u32, stride))
+                    }
+                    _ => {
+                        self.memory = Some(memory);
+                        self.bindings = Some(bindings);
+                        return false;
+                    }
+                }
+            }
+            None => None,
+        };
+        // SAFETY: recording; the pipeline, layout and sets match; the
+        // records lie in a live import.
         unsafe {
-            gpu.record_compute_dispatch(buffer, &compute.pipeline, &sets, &user, groups);
+            // (An indirect dispatch binds everything with an empty one.)
+            let direct = if records.is_some() { [0; 3] } else { groups };
+            gpu.record_compute_dispatch(buffer, &compute.pipeline, &sets, &user, direct);
+            if let Some((b, offset, count, stride)) = records {
+                for i in 0..count {
+                    device.cmd_dispatch_indirect(buffer, b, offset + u64::from(i) * u64::from(stride));
+                }
+            }
         }
         self.memory = Some(memory);
         self.bindings = Some(bindings);
@@ -1098,6 +1181,7 @@ impl Exec {
                     | Cmd::Resolve { .. }
                     | Cmd::Barrier
                     | Cmd::Dispatch { .. }
+                    | Cmd::Indirect { kind: 2, .. }
             ) {
                 self.end_rendering(buffer, &mut open);
             }
@@ -1263,7 +1347,24 @@ impl Exec {
                 Cmd::Table { compute: true, slot, handle } => roots.entry(*slot).or_default().table = *handle,
                 Cmd::View { compute: true, slot, address } => roots.entry(*slot).or_default().address = *address,
                 Cmd::Dispatch { x, y, z } => {
-                    if self.dispatch(buffer, compute_pipeline, &roots, &heaps, [*x, *y, *z]) {
+                    if self.dispatch(buffer, compute_pipeline, &roots, &heaps, [*x, *y, *z], None) {
+                        work = true;
+                    } else {
+                        self.stats.not_run += 1;
+                    }
+                }
+                Cmd::Indirect { kind: 2, address, stride, max, count } => {
+                    // shortcut: a counted dispatch would run every record up
+                    // to the most; the count is the card's to know. Left out.
+                    if count.is_none() && self.dispatch(buffer, compute_pipeline, &roots, &heaps, [0; 3], Some((*address, *stride, *max))) {
+                        work = true;
+                    } else {
+                        self.stats.not_run += 1;
+                    }
+                }
+                Cmd::Indirect { kind, address, stride, max, count } => {
+                    let call = Call::Indirect { kind: *kind, address: *address, stride: *stride, max: *max, count: *count };
+                    if self.draw(buffer, graphics_pipeline, &graphics_roots, &heaps, &st, &mut open, call) {
                         work = true;
                     } else {
                         self.stats.not_run += 1;
@@ -2057,6 +2158,26 @@ mod tests {
             Cmd::Pipeline(pipeline),
             Cmd::Table { compute: true, slot: 0, handle: heap_start + 5 * 32 },
             Cmd::Dispatch { x: 1, y: 1, z: 1 },
+        ])
+        .unwrap();
+        // SAFETY: as above.
+        let written: Vec<u32> = (0..64).map(|i| unsafe { (data as *const u32).add(i).read_volatile() }).collect();
+        assert_eq!(written, vec![7; 64]);
+
+        // The same as an indirect dispatch (ExecuteIndirect): its arguments,
+        // one group each way, in title memory.
+        let args = crate::resource::test_buffer(4096);
+        let args_at = crate::resource::buffer_bytes(args).unwrap().0;
+        // SAFETY: inside both buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), args_at, 12);
+            std::ptr::write_bytes(data, 0, 256);
+        }
+        exec.run(&[
+            Cmd::Heaps(vec![heap as usize]),
+            Cmd::Pipeline(pipeline),
+            Cmd::Table { compute: true, slot: 0, handle: heap_start + 5 * 32 },
+            Cmd::Indirect { kind: 2, address: args_at as u64, stride: 12, max: 1, count: None },
         ])
         .unwrap();
         // SAFETY: as above.

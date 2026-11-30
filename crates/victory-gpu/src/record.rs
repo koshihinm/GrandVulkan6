@@ -66,6 +66,11 @@ pub(crate) enum Cmd {
     CopyFootprint { to_texture: bool, texture: usize, sub: u32, address: u64, footprint: [u32; 5], at: [u32; 3], area: Option<[u32; 6]> },
     /// `ResolveSubresource`: a multisampled subresource into a plain one.
     Resolve { dst: usize, dst_sub: u32, src: usize, src_sub: u32 },
+    /// `ExecuteIndirect` of a signature of one draw (`kind` 0), indexed
+    /// draw (1), dispatch (2) or mesh dispatch (10): up to `max` records of
+    /// `stride` bytes at `address` (title memory), as many as the dword at
+    /// `count` says if there is one.
+    Indirect { kind: u32, address: u64, stride: u32, max: u32, count: Option<u64> },
     /// A resource barrier: the work before is done before the work after.
     Barrier,
 }
