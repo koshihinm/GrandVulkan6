@@ -297,6 +297,35 @@ impl Exec {
         }
     }
 
+    /// Resolves subresource `src_sub` of the multisampled `src` into
+    /// `dst_sub` of `dst` (colour images; depth is not resolved).
+    fn resolve(&mut self, buffer: vk::CommandBuffer, dst: usize, dst_sub: u32, src: usize, src_sub: u32) -> bool {
+        let device = &self.gpu.device;
+        for r in [src, dst] {
+            match self.image(r as This) {
+                Some(image) => Self::prepare(device, buffer, image),
+                None => return false,
+            }
+        }
+        let (Some(s), Some(d)) = (self.images.get(&src), self.images.get(&dst)) else { return false };
+        if s.aspect != vk::ImageAspectFlags::COLOR || d.aspect != vk::ImageAspectFlags::COLOR || s.desc.samples <= 1 || d.desc.samples > 1 {
+            return false;
+        }
+        let (d_mip, d_layer) = (dst_sub % d.mips, (dst_sub / d.mips) % d.layers);
+        let s_layer = (src_sub / s.mips) % s.layers;
+        let extent = vk::Extent3D {
+            width: s.extent.width.min((d.extent.width >> d_mip).max(1)),
+            height: s.extent.height.min((d.extent.height >> d_mip).max(1)),
+            depth: 1,
+        };
+        let layers = |mip, layer| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: layer, layer_count: 1 };
+        let region = vk::ImageResolve::default().src_subresource(layers(0, s_layer)).dst_subresource(layers(d_mip, d_layer)).extent(extent);
+        // SAFETY: recording; both images are in GENERAL.
+        unsafe { device.cmd_resolve_image(buffer, s.handle(), vk::ImageLayout::GENERAL, d.handle(), vk::ImageLayout::GENERAL, &[region]) };
+        self.stats.copies += 1;
+        true
+    }
+
     /// Copies `len` bytes of title memory from `src` to `dst` on the card
     /// (both imported); `false` if either is not, or the ranges overlap in
     /// one import.
@@ -446,10 +475,13 @@ impl Exec {
     /// The view a draw renders to through the target view `tv`: the view,
     /// its format, and the mip's width and height; `None` if the resource
     /// cannot be one (no image, not made for it, a 3D image).
-    fn attachment(&mut self, buffer: vk::CommandBuffer, tv: crate::descriptor::TargetView) -> Option<(vk::ImageView, vk::Format, u32, u32)> {
+    fn attachment(&mut self, buffer: vk::CommandBuffer, tv: crate::descriptor::TargetView, samples: u32) -> Option<(vk::ImageView, vk::Format, u32, u32)> {
         let gpu = self.gpu;
         let image = self.image(tv.resource)?;
         let wanted = if tv.depth { vk_resource::FLAG_DEPTH_STENCIL } else { vk_resource::FLAG_RENDER_TARGET };
+        if image.desc.samples.max(1) != samples {
+            return None;
+        }
         if image.desc.flags & wanted == 0 || image.extent.depth > 1 || tv.depth == (image.aspect == vk::ImageAspectFlags::COLOR) {
             return None;
         }
@@ -518,12 +550,14 @@ impl Exec {
         if open.as_ref() != Some(&key) {
             self.end_rendering(buffer, open);
         }
-        // The targets (made ready outside a render scope).
+        // The targets (made ready outside a render scope), of the
+        // pipeline's sample count.
+        let samples = g.state.samples.clamp(1, 16).next_power_of_two();
         let mut colors = Vec::new();
         let mut color_views = Vec::new();
         let (mut width, mut height) = (u32::MAX, u32::MAX);
         for &h in &st.rtvs {
-            match crate::descriptor::target_view(h).filter(|t| !t.depth).and_then(|t| self.attachment(buffer, t)) {
+            match crate::descriptor::target_view(h).filter(|t| !t.depth).and_then(|t| self.attachment(buffer, t, samples)) {
                 Some((view, format, w, hh)) => {
                     colors.push(format);
                     color_views.push(view);
@@ -535,7 +569,7 @@ impl Exec {
                 }
             }
         }
-        let depth = crate::descriptor::target_view(st.dsv).filter(|t| t.depth).and_then(|t| self.attachment(buffer, t));
+        let depth = crate::descriptor::target_view(st.dsv).filter(|t| t.depth).and_then(|t| self.attachment(buffer, t, samples));
         if let Some((_, _, w, hh)) = depth {
             (width, height) = (width.min(w), height.min(hh));
         }
@@ -895,6 +929,7 @@ impl Exec {
                     | Cmd::CopyTexture { .. }
                     | Cmd::CopyMemory { .. }
                     | Cmd::CopyFootprint { .. }
+                    | Cmd::Resolve { .. }
                     | Cmd::Barrier
                     | Cmd::Dispatch { .. }
             ) {
@@ -970,6 +1005,11 @@ impl Exec {
                 }
                 Cmd::CopyTexture { dst, dst_sub, src, src_sub, at, area } => {
                     if self.copy(buffer, *dst, *dst_sub, *src, *src_sub, *at, *area, false) {
+                        work = true;
+                    }
+                }
+                Cmd::Resolve { dst, dst_sub, src, src_sub } => {
+                    if self.resolve(buffer, *dst, *dst_sub, *src, *src_sub) {
                         work = true;
                     }
                 }
@@ -1293,7 +1333,7 @@ pub(crate) fn presented(resource: This) -> Option<(vk::Image, vk::Extent2D, vk::
 }
 
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
-    let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR)?;
+    let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
 }
 

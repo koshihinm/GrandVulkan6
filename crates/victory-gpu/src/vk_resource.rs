@@ -152,6 +152,7 @@ pub struct ImageSpec {
     pub layers: u32,
     pub usage: vk::ImageUsageFlags,
     pub flags: vk::ImageCreateFlags,
+    pub samples: vk::SampleCountFlags,
 }
 
 /// Image parameters for a texture description.
@@ -162,9 +163,11 @@ pub fn image_spec(d: &Desc) -> Result<ImageSpec, SpecError> {
         4 => vk::ImageType::TYPE_3D,
         _ => return Err(SpecError::NotTexture),
     };
-    if d.samples > 1 {
+    // Multisampled: 2D, one mip, a sample count Vulkan has.
+    if !matches!(d.samples, 0 | 1 | 2 | 4 | 8 | 16) || (d.samples > 1 && d.dimension != 3) {
         return Err(SpecError::Multisampled(d.samples));
     }
+    let samples = vk::SampleCountFlags::from_raw(d.samples.max(1));
     let format = format(d.format).ok_or(SpecError::UnknownFormat(d.format))?;
     let format = if d.flags & FLAG_DEPTH_STENCIL != 0 { depth_format(format) } else { format };
     let three_d = d.dimension == 4;
@@ -188,11 +191,12 @@ pub fn image_spec(d: &Desc) -> Result<ImageSpec, SpecError> {
     if d.flags & FLAG_DEPTH_STENCIL != 0 {
         usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
     }
-    if d.flags & FLAG_UNORDERED != 0 {
+    // (Multisampled storage images are not asked of the device.)
+    if d.flags & FLAG_UNORDERED != 0 && d.samples <= 1 {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
     let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-    if d.dimension == 3 && layers >= 6 {
+    if d.dimension == 3 && layers >= 6 && d.samples <= 1 {
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
     if three_d {
@@ -206,10 +210,11 @@ pub fn image_spec(d: &Desc) -> Result<ImageSpec, SpecError> {
             height: if d.dimension == 2 { 1 } else { d.height.max(1) },
             depth,
         },
-        mips: u32::from(d.mips).max(1),
+        mips: if d.samples > 1 { 1 } else { u32::from(d.mips).max(1) },
         layers,
         usage,
         flags,
+        samples,
     })
 }
 
@@ -222,7 +227,7 @@ impl ImageSpec {
             .extent(self.extent)
             .mip_levels(self.mips)
             .array_layers(self.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(self.samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(self.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -456,7 +461,10 @@ mod tests {
         assert_eq!(image_spec(&d), Err(SpecError::NotTexture));
         d.dimension = 3;
         d.samples = 4;
-        assert_eq!(image_spec(&d), Err(SpecError::Multisampled(4)));
+        let s = image_spec(&d).unwrap();
+        assert_eq!((s.samples, s.mips), (vk::SampleCountFlags::TYPE_4, 1));
+        d.samples = 3;
+        assert_eq!(image_spec(&d), Err(SpecError::Multisampled(3)));
         d.samples = 1;
         d.format = 0;
         assert_eq!(image_spec(&d), Err(SpecError::UnknownFormat(0)));

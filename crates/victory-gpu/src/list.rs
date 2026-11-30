@@ -452,7 +452,8 @@ extern "system" fn resolve(
         dst as usize,
         src as usize,
     );
-    let _ = (this, dst, dst_sub, src, src_sub, format);
+    let _ = format;
+    crate::record::record(this, crate::record::Cmd::Resolve { dst: dst as usize, dst_sub, src: src as usize, src_sub });
 }
 
 

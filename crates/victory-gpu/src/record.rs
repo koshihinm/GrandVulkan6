@@ -61,6 +61,8 @@ pub(crate) enum Cmd {
     /// the texture at `at`, or (`to_texture` false) out of it into the
     /// footprint at `at`; `area` the source box.
     CopyFootprint { to_texture: bool, texture: usize, sub: u32, address: u64, footprint: [u32; 5], at: [u32; 3], area: Option<[u32; 6]> },
+    /// `ResolveSubresource`: a multisampled subresource into a plain one.
+    Resolve { dst: usize, dst_sub: u32, src: usize, src_sub: u32 },
     /// A resource barrier: the work before is done before the work after.
     Barrier,
 }
