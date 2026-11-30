@@ -53,6 +53,8 @@ pub(crate) struct Bindings {
     sampler_heap: Option<VisibleHeap>,
     /// Slots encoded since the start, for the log.
     pub(crate) encoded: u64,
+    /// Which sets (`true`: samplers) had their elements past the heap filled.
+    filled: Vec<bool>,
 }
 
 impl Bindings {
@@ -99,6 +101,7 @@ impl Bindings {
             view_heap: None,
             sampler_heap: None,
             encoded: 0,
+            filled: Vec::new(),
         })
     }
 
@@ -153,8 +156,20 @@ impl Bindings {
         } else {
             self.view_heap = Some(heap);
         }
-        let count = heap.count.min(if heap.samplers { self.sampler_count } else { self.views });
+        let limit = if heap.samplers { self.sampler_count } else { self.views };
+        let count = heap.count.min(limit);
         self.encode(heap, 0..count, memory, images);
+        // The arrays' elements past the heap's slots: null (or the plain
+        // sampler), so no index a shader computes reads an unwritten one.
+        if !self.filled.contains(&heap.samplers) {
+            let rest: Vec<(u32, Encoded)> = (count..limit)
+                .map(|i| (i, if heap.samplers { Encoded::Sampler(self.default_sampler) } else { Encoded::Null }))
+                .collect();
+            for chunk in rest.chunks(BATCH) {
+                self.write(chunk);
+            }
+            self.filled.push(heap.samplers);
+        }
         tracing::info!(
             slots = count,
             samplers = heap.samplers,

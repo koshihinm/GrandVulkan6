@@ -40,6 +40,8 @@ struct Job {
 pub(crate) struct Compute {
     pub(crate) pipeline: VkCompute,
     pub(crate) host: Arc<HostShader>,
+    /// The shader's hash, as the log names it.
+    pub(crate) hash: String,
 }
 
 /// The compute pipelines made, by the title's pipeline object.
@@ -153,7 +155,7 @@ fn work(gpu: &'static Gpu, api: Api, jobs: Receiver<Job>) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get_or_insert_with(HashMap::new)
-                        .insert(job.pipeline, Arc::new(Compute { pipeline: compute, host: only.clone() }));
+                        .insert(job.pipeline, Arc::new(Compute { pipeline: compute, host: only.clone(), hash: job.shaders[0].hash.clone() }));
                     Ok(true)
                 }
                 stages => {

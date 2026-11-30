@@ -68,6 +68,9 @@ struct Exec {
     /// Descriptor sets of one submission (root views, the immediate
     /// samplers); reset after each.
     pool: vk::DescriptorPool,
+    /// The compute pipelines (shader hashes) the submission being made
+    /// dispatched, for the error if it fails.
+    ran: Vec<String>,
 }
 
 /// A root argument, as the list set it.
@@ -148,6 +151,7 @@ impl Exec {
             memory,
             bindings,
             pool,
+            ran: Vec::new(),
         }
     }
 
@@ -161,14 +165,19 @@ impl Exec {
             return false;
         }
         let Some(compute) = crate::vk_title::compute(pipeline) else { return false };
+        if skipped(&compute.hash) {
+            return false;
+        }
+        // Without its view heap a table offset would be an address: never run.
+        let view_heap = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| !h.samplers);
+        if view_heap.is_none() && compute.host.user_data.iter().any(|u| matches!(u.root, RootType::Table)) {
+            return false;
+        }
         let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) else { return false };
         bindings.update(heaps, &mut memory, self);
         let gpu = self.gpu;
         let device = &gpu.device;
         let host = &compute.host;
-        let heap_start = |samplers: bool| {
-            heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| h.samplers == samplers).map_or(0, |h| h.start)
-        };
         // The user data: each dword from the root argument that fills it.
         let mut user = vec![0u32; host.user_data_dwords() as usize];
         for u in &host.user_data {
@@ -176,9 +185,13 @@ impl Exec {
             let root = roots.get(&u32::from(u.slot));
             *at = match u.root {
                 RootType::Constants => root.and_then(|r| r.constants.get(u.dword as usize)).copied().unwrap_or(0),
+                // A table outside the bound heaps reads slot 0, never past the arrays.
                 RootType::Table => root.map_or(0, |r| {
-                    let samplers = crate::descriptor::visible_heap_of(r.table).is_some_and(|h| h.samplers);
-                    r.table.saturating_sub(heap_start(samplers)) as u32
+                    let bound = heaps.iter().filter_map(|&h| crate::descriptor::visible_heap(h)).find(|h| {
+                        let step = if h.samplers { 16 } else { 32 };
+                        (h.start..h.start + u64::from(h.count) * step).contains(&r.table)
+                    });
+                    bound.map_or(0, |h| (r.table - h.start) as u32)
                 }),
                 RootType::Descriptor => root.map_or(0, |r| (r.address >> (32 * u.dword.min(1))) as u32),
                 _ => 0,
@@ -249,6 +262,9 @@ impl Exec {
         self.memory = Some(memory);
         self.bindings = Some(bindings);
         self.stats.dispatched += 1;
+        if !self.ran.contains(&compute.hash) && self.ran.len() < 32 {
+            self.ran.push(compute.hash.clone());
+        }
         true
     }
 
@@ -566,6 +582,25 @@ fn whole(image: &Image) -> vk::ImageSubresourceRange {
         .layer_count(vk::REMAINING_ARRAY_LAYERS)
 }
 
+/// `VICTORY_VK_DISPATCH_SKIP=<hash>,...`: compute pipelines (by shader hash,
+/// as the log names them) whose dispatches are left out.
+fn skipped(hash: &str) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("VICTORY_VK_DISPATCH_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    })
+    .iter()
+    .any(|h| hash.starts_with(h.as_str()))
+}
+
+/// Set once the device is lost: nothing more is recorded.
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs the commands of `lists`, in order, as one submission.
 pub(crate) fn execute(lists: &[This]) {
     let Some(exec) = exec() else { return };
@@ -573,10 +608,25 @@ pub(crate) fn execute(lists: &[This]) {
     if cmds.is_empty() {
         return;
     }
+    if LOST.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
+    exec.ran.clear();
     if let Err(e) = exec.run(&cmds) {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::error!("a Vulkan submission failed ({e:?})"));
+        let ran = exec.ran.clone();
+        let submission = exec.stats.submissions;
+        ONCE.call_once(|| {
+            tracing::error!(
+                submission,
+                compute_pipelines = ?ran,
+                "a Vulkan submission failed ({e:?}); the compute pipelines it dispatched (by shader hash; VICTORY_VK_DISPATCH_SKIP leaves some out, VICTORY_VK_DISPATCH=0 all)"
+            )
+        });
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -701,7 +751,7 @@ mod tests {
             .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, crate::vk_heap::layouts(gpu))
             .unwrap_or_else(|e| panic!("{e}"));
         let pipeline = 0x5eed_0001usize;
-        crate::vk_title::register(pipeline, crate::vk_title::Compute { pipeline: made, host: shader.clone() });
+        crate::vk_title::register(pipeline, crate::vk_title::Compute { pipeline: made, host: shader.clone(), hash: "test".into() });
 
         // The UAV: 64 words of title memory, raw, in slot 3 of a visible heap.
         let buffer = crate::resource::test_buffer(4096);

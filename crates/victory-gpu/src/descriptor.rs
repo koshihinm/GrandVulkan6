@@ -191,17 +191,28 @@ pub(crate) struct VisibleHeap {
 /// The shader-visible heaps made (kept: heaps are few and live long).
 static VISIBLE: std::sync::Mutex<Vec<VisibleHeap>> = std::sync::Mutex::new(Vec::new());
 
-/// The shader-visible heap whose slots hold `handle`, if one does.
-pub(crate) fn visible_heap_of(handle: u64) -> Option<VisibleHeap> {
-    VISIBLE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|h| {
-        let step = if h.samplers { 16 } else { 32 };
-        (h.start..h.start + u64::from(h.count) * step).contains(&handle)
-    }).copied()
-}
-
 /// The shader-visible heap of `object`, if it is one.
+///
+/// A heap the title binds (`SetDescriptorHeaps`) is shader-visible whatever
+/// flags it was made with: one not seen as such at creation is taken from
+/// its object and kept from then on.
 pub(crate) fn visible_heap(object: usize) -> Option<VisibleHeap> {
-    VISIBLE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|h| h.object == object).copied()
+    let mut visible = VISIBLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = visible.iter().rev().find(|h| h.object == object) {
+        return Some(*h);
+    }
+    if object == 0 {
+        return None;
+    }
+    // SAFETY: the title binds one of our heap objects.
+    let h = heap(object as This);
+    if !matches!(h.desc.kind, VIEWS_KIND | SAMPLERS) || h.start == 0 {
+        return None;
+    }
+    let made = VisibleHeap { object, start: h.start, count: h.desc.count, samplers: h.desc.kind == SAMPLERS };
+    tracing::info!(?made, flags = h.desc.flags, "a descriptor heap the title binds");
+    visible.push(made);
+    Some(made)
 }
 
 /// Descriptor slots written since the last [`take_written`]: `(first
