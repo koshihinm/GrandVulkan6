@@ -62,7 +62,15 @@ struct Exec {
     /// By the title's resource object address.
     images: HashMap<usize, Image>,
     /// Images that could not be made, by address, with why (said once).
-    refused: HashMap<usize, String>,
+    refused: HashMap<usize, (Desc, String)>,
+    /// Images replaced (another resource at their object's address) and
+    /// their views, destroyed once the submission being recorded is done:
+    /// commands recorded before still use them.
+    graveyard: Vec<Image>,
+    dead_views: Vec<vk::ImageView>,
+    /// Resources whose image was replaced: the heap slots that name them
+    /// are encoded again (their descriptors named the old image's views).
+    stale: Vec<usize>,
     stats: Stats,
     /// Image views made for descriptors: by image, format, mips.
     views: HashMap<(usize, vk::Format, u32, u32), vk::ImageView>,
@@ -195,6 +203,9 @@ impl Exec {
             allocator,
             images: HashMap::new(),
             refused: HashMap::new(),
+            graveyard: Vec::new(),
+            dead_views: Vec::new(),
+            stale: Vec::new(),
             stats: Stats::default(),
             views: HashMap::new(),
             memory,
@@ -801,15 +812,30 @@ impl Exec {
     fn image(&mut self, resource: This) -> Option<&mut Image> {
         let key = resource as usize;
         let desc = texture_desc(resource)?;
-        if self.images.get(&key).is_some_and(|i| i.desc != desc) {
-            // Another resource at the same address: the old image goes.
-            // shortcut: dropped while the queue is idle (every submission
-            // is waited for).
-            self.images.remove(&key);
+        if self.images.get(&key).is_some_and(|i| i.desc != desc)
+            && let Some(old) = self.images.remove(&key)
+        {
+            // Another resource at the same address: the old image goes,
+            // with its views, once the submission is done, and the heap
+            // slots that named it are encoded again.
+            let raw = ash::vk::Handle::as_raw(old.handle()) as usize;
+            let mask = !(3usize << 62);
+            let dead: Vec<_> = self.views.keys().filter(|k| k.0 & mask == raw & mask).copied().collect();
+            for k in dead {
+                if let Some(v) = self.views.remove(&k) {
+                    self.dead_views.push(v);
+                }
+            }
+            self.graveyard.push(old);
+            self.stale.push(key);
         }
         if !self.images.contains_key(&key) {
-            if self.refused.contains_key(&key) {
-                return None;
+            match self.refused.get(&key) {
+                Some((d, _)) if *d == desc => return None,
+                Some(_) => {
+                    self.refused.remove(&key);
+                }
+                None => {}
             }
             let made = vk_resource::image_spec(&desc)
                 .map_err(|e| format!("{e:?}"))
@@ -843,7 +869,7 @@ impl Exec {
                 }
                 Err(why) => {
                     tracing::warn!(?desc, why, "a title texture has no Vulkan image");
-                    self.refused.insert(key, why);
+                    self.refused.insert(key, (desc, why));
                     return None;
                 }
             }
@@ -1106,6 +1132,12 @@ impl Exec {
         if work {
             gpu.submit_command_buffers(&[buffer])?;
         }
+        // The card is done with what the submission used (it was waited for).
+        for v in self.dead_views.drain(..) {
+            // SAFETY: made on this device; nothing recorded uses it any more.
+            unsafe { gpu.device.destroy_image_view(v, None) };
+        }
+        self.graveyard.clear();
         self.indirect_used = 0;
         // SAFETY: the submission was waited for: nothing uses the sets.
         unsafe { device.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())? };
@@ -1546,6 +1578,10 @@ fn texel_bytes(format: vk::Format) -> u32 {
 }
 
 impl Images for Exec {
+    fn take_stale(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.stale)
+    }
+
     fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView> {
         let gpu = self.gpu;
         let (handle, own_format, all_mips, depth, layers, own_aspect, ready, flags) = {

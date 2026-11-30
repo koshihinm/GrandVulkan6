@@ -38,6 +38,9 @@ pub(crate) trait Images {
     /// (`storage`) for storage; `None` if it has no image or cannot be
     /// viewed so.
     fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView>;
+    /// Resources whose image was replaced since the last call: views of
+    /// them made before name an image that is going.
+    fn take_stale(&mut self) -> Vec<usize>;
 }
 
 pub(crate) struct Bindings {
@@ -60,6 +63,9 @@ pub(crate) struct Bindings {
     /// The view heap's strides and format kinds
     /// (`victory_shader::emit::SLOT_STRIDES`), dword `i` for slot `i`.
     strides: Option<VkBuffer>,
+    /// The view heap's slots that name each resource (by its object), for
+    /// encoding them again when its image is replaced.
+    by_resource: HashMap<usize, std::collections::HashSet<u32>>,
 }
 
 impl Bindings {
@@ -116,6 +122,7 @@ impl Bindings {
             encoded: 0,
             filled: Vec::new(),
             strides,
+            by_resource: HashMap::new(),
         })
     }
 
@@ -158,6 +165,22 @@ impl Bindings {
         }
         if let Some(heap) = self.sampler_heap {
             self.encode(heap, samplers.into_iter(), memory, images);
+        }
+        self.refresh_stale(memory, images);
+    }
+
+    /// Encodes again the slots naming resources whose image was replaced
+    /// (also while encoding: a slot encoded before the replacement in the
+    /// same pass names the old image's view).
+    fn refresh_stale(&mut self, memory: &mut TitleMemory, images: &mut dyn Images) {
+        let Some(heap) = self.view_heap else { return };
+        for _ in 0..4 {
+            let stale = images.take_stale();
+            if stale.is_empty() {
+                return;
+            }
+            let slots: Vec<u32> = stale.iter().filter_map(|r| self.by_resource.get(r)).flat_map(|s| s.iter().copied()).collect();
+            self.encode(heap, slots.into_iter(), memory, images);
         }
     }
 
@@ -204,6 +227,9 @@ impl Bindings {
                 Encoded::Sampler(self.sampler(view.as_ref()))
             } else {
                 self.stride(i, view.as_ref());
+                if let Some(View::Shader(r, _) | View::Unordered(r, _, _)) = view.as_ref() {
+                    self.by_resource.entry(*r).or_default().insert(i);
+                }
                 self.resource(view.as_ref(), memory, images)
             };
             pending.push((i, encoded));
