@@ -157,6 +157,8 @@ struct Stats {
     /// Textures brought up from title memory, and their bytes.
     uploads: u64,
     uploaded_bytes: u64,
+    /// Looks at texture memory none of which could be read.
+    unreadable: u64,
     clears: u64,
     copies: u64,
     /// Recorded but not run: draws, dispatches.
@@ -261,11 +263,29 @@ impl Exec {
         if plane.desc.element_bytes != texel_bytes(image.format) || plane.desc.samples != 1 {
             return;
         }
+        // A streamed texture may hold its smaller mips only: they lie at the
+        // start of its memory, and what lies past them may not be mapped
+        // (or be another texture's). The most detailed mip whose memory
+        // reads is where the upload begins.
+        let mips = image.mips.min(plane.mips.len() as u32);
         let mut tiled = vec![0u8; plane.size as usize];
-        if !crate::memory::read_into(data, &mut tiled) {
-            return;
+        let mut first = 0;
+        loop {
+            if first >= mips {
+                self.stats.unreadable += 1;
+                return;
+            }
+            let n = plane.bytes_from(first) as usize;
+            if crate::memory::read_into(data, &mut tiled[..n]) {
+                break;
+            }
+            first += 1;
         }
-        let hash = *blake3::hash(&tiled).as_bytes();
+        let read = plane.bytes_from(first) as usize;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&first.to_le_bytes());
+        hasher.update(&tiled[..read]);
+        let hash = *hasher.finalize().as_bytes();
         if image.content == Some(hash) {
             // Unchanged: a hot image cools after a while.
             if let Some(quiet) = image.hot.as_mut() {
@@ -283,13 +303,12 @@ impl Exec {
         // Linear rows of every subresource, one after another.
         let three_d = plane.desc.dimension == victory_formats::texture::Dimension::Tex3d;
         let slices = if three_d { 1 } else { image.layers };
-        let mips = image.mips.min(plane.mips.len() as u32);
         let bytes = u64::from(plane.desc.element_bytes);
         let block = plane.desc.block;
         let mut linear = Vec::new();
         let mut regions = Vec::new();
         for slice in 0..slices {
-            for mip in 0..mips {
+            for mip in first..mips {
                 let m = &plane.mips[mip as usize];
                 let row = u64::from(m.width) * bytes;
                 let size = row * u64::from(m.height) * u64::from(m.depth.max(1));
@@ -1416,6 +1435,7 @@ impl Exec {
                 dispatched = self.stats.dispatched,
                 drawn = self.stats.drawn,
                 uploads = self.stats.uploads,
+                unreadable_textures = self.stats.unreadable,
                 slots_refreshed = self.bindings.as_ref().map_or(0, |b| b.refreshed),
                 uploaded_mib = self.stats.uploaded_bytes >> 20,
                 not_run = self.stats.not_run,
