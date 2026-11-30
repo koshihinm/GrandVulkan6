@@ -1012,6 +1012,24 @@ impl Exec {
             ) {
                 self.end_rendering(buffer, &mut open);
             }
+            // Clears, copies and resolves are transfers on the card: D3D
+            // orders a clear and the draws to the target after it without
+            // a barrier (both are render target work there), Vulkan does
+            // not. Each is ordered against the work before it here, and
+            // the work after it below.
+            let transfer = matches!(
+                cmd,
+                Cmd::ClearRtv { .. }
+                    | Cmd::ClearDsv { .. }
+                    | Cmd::CopyResource { .. }
+                    | Cmd::CopyTexture { .. }
+                    | Cmd::CopyMemory { .. }
+                    | Cmd::CopyFootprint { .. }
+                    | Cmd::Resolve { .. }
+            );
+            if transfer {
+                full_barrier(device, buffer);
+            }
             match cmd {
                 Cmd::ClearRtv { handle, color } => {
                     let Some(view) = crate::descriptor::target_view(*handle) else { continue };
@@ -1108,17 +1126,7 @@ impl Exec {
                         work = true;
                     }
                 }
-                Cmd::Barrier => {
-                    let barrier = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-                    // SAFETY: recording.
-                    unsafe {
-                        device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&barrier));
-                    }
-                }
+                Cmd::Barrier => full_barrier(device, buffer),
                 Cmd::Pipeline(p) => {
                     if crate::vk_title::graphics(*p).is_some()
                         || (crate::vk_title::compute(*p).is_none() && crate::pipeline::graphics_state(*p).is_some())
@@ -1188,6 +1196,9 @@ impl Exec {
                         self.stats.not_run += 1;
                     }
                 }
+            }
+            if transfer {
+                full_barrier(device, buffer);
             }
         }
         self.end_rendering(buffer, &mut open);
@@ -1559,6 +1570,18 @@ const RELOOK: u64 = 32;
 /// Bytes of texture memory looked at again per submission, at most (one
 /// texture larger than that alone).
 const RELOOK_BYTES: u64 = 64 << 20;
+
+/// Orders all the work recorded before against all the work after: every
+/// write before is done and visible to every access after.
+fn full_barrier(device: &ash::Device, buffer: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    // SAFETY: recording, outside a render scope.
+    unsafe { device.cmd_pipeline_barrier2(buffer, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+}
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as a Vulkan topology.
 fn topology(d3d: u32) -> vk::PrimitiveTopology {
