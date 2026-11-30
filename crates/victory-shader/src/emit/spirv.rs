@@ -103,6 +103,13 @@ pub struct BindingMap {
     /// The immediate samplers `s0..s<count>` (space 0) as bindings 0 to
     /// count-1 of this set: `(set, count)`.
     pub static_samplers: Option<(u32, u32)>,
+    /// Record the outputs ([`recorded_outputs`]) of the stage before the
+    /// pixel stage.
+    pub record_outputs: bool,
+    /// The previous stage's outputs: the inputs of the same semantic and
+    /// index take their locations (the stages' signatures pack registers
+    /// apart).
+    pub link_inputs: Option<Vec<IoLink>>,
     /// The binding of `s0` in that set (the stages of a graphics pipeline
     /// share the set, each its own run of bindings).
     pub static_sampler_base: u32,
@@ -501,6 +508,88 @@ type EndThread = unsafe extern "C" fn();
 type LogCb = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
 type SetLog = unsafe extern "C" fn(Option<LogCb>, *mut c_void);
 type SetWords = unsafe extern "C" fn(*mut c_void, u32);
+type IoRemapCb = unsafe extern "C" fn(*mut c_void, *const D3dStageIo, *mut VulkanStageIo) -> u8;
+type SetIoRemapper = unsafe extern "C" fn(*mut c_void, IoRemapCb, *mut c_void);
+
+/// `dxil_spv_d3d_shader_stage_io` (the C API fills the semantic and index).
+#[repr(C)]
+struct D3dStageIo {
+    semantic: *const c_char,
+    semantic_index: u32,
+    start_row: u32,
+    rows: u32,
+}
+
+/// `dxil_spv_vulkan_shader_stage_io`.
+#[repr(C)]
+struct VulkanStageIo {
+    location: u32,
+    component: u32,
+    flags: u32,
+}
+
+/// One user varying of a stage interface: semantic, index, and where it
+/// lives (location, component; flags 1: per primitive).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoLink {
+    pub semantic: String,
+    pub index: u32,
+    pub location: u32,
+    pub component: u32,
+    pub flags: u32,
+}
+
+std::thread_local! {
+    /// The outputs the conversion running on this thread declared
+    /// ([`BindingMap::record_outputs`]), and the inputs it found no output
+    /// for so far.
+    static OUTPUTS: std::cell::RefCell<(Vec<IoLink>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+/// The outputs the last conversion on this thread declared, if it was asked
+/// to record them.
+pub fn recorded_outputs() -> Vec<IoLink> {
+    OUTPUTS.with(|o| o.borrow().0.clone())
+}
+
+unsafe extern "C" fn record_output(_: *mut c_void, d3d: *const D3dStageIo, vk: *mut VulkanStageIo) -> u8 {
+    // SAFETY: the converter passes both, the semantic a C string.
+    let (d3d, vk) = unsafe { (&*d3d, &*vk) };
+    let semantic = if d3d.semantic.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(d3d.semantic) }.to_string_lossy().into_owned() };
+    OUTPUTS.with(|o| {
+        o.borrow_mut().0.push(IoLink { semantic, index: d3d.semantic_index, location: vk.location, component: vk.component, flags: vk.flags })
+    });
+    1
+}
+
+unsafe extern "C" fn link_input(user: *mut c_void, d3d: *const D3dStageIo, vk: *mut VulkanStageIo) -> u8 {
+    // SAFETY: as above; `user` is the map `convert` was given.
+    let (map, d3d, vk) = unsafe { (map_of(user), &*d3d, &mut *vk) };
+    let semantic = if d3d.semantic.is_null() { std::borrow::Cow::Borrowed("") } else { unsafe { std::ffi::CStr::from_ptr(d3d.semantic) }.to_string_lossy() };
+    let Some(links) = &map.link_inputs else { return 1 };
+    match links.iter().find(|l| l.index == d3d.semantic_index && l.semantic.eq_ignore_ascii_case(&semantic)) {
+        Some(l) => {
+            vk.location = l.location;
+            vk.component = l.component;
+            vk.flags = l.flags;
+        }
+        None => {
+            // No output writes it: a location of its own past them all
+            // (reads are undefined, as on D3D).
+            let past = links.iter().map(|l| l.location + 1).max().unwrap_or(0);
+            let k = OUTPUTS.with(|o| {
+                let mut o = o.borrow_mut();
+                o.1 += 1;
+                o.1 - 1
+            });
+            note(format!("pixel input {semantic}{} has no output", d3d.semantic_index));
+            vk.location = past + k;
+            vk.component = 0;
+            vk.flags = 0;
+        }
+    }
+    1
+}
 
 /// The entry points of the library that [`convert`] uses.
 #[derive(Clone, Copy)]
@@ -519,6 +608,8 @@ pub struct Api {
     set_cbv_remapper: SetCbvRemapper,
     set_log: SetLog,
     set_root_constant_words: SetWords,
+    set_stage_input_remapper: Option<SetIoRemapper>,
+    set_stage_output_remapper: Option<SetIoRemapper>,
 }
 
 impl Api {
@@ -573,6 +664,8 @@ impl Api {
             set_cbv_remapper: symbol!("dxil_spv_converter_set_cbv_remapper"),
             set_log: symbol!("dxil_spv_set_thread_log_callback"),
             set_root_constant_words: symbol!("dxil_spv_converter_set_root_constant_word_count"),
+            set_stage_input_remapper: Some(symbol!("dxil_spv_converter_set_stage_input_remapper")),
+            set_stage_output_remapper: Some(symbol!("dxil_spv_converter_set_stage_output_remapper")),
         })
     }
 
@@ -634,6 +727,8 @@ impl Api {
             set_cbv_remapper: symbol!("dxil_spv_converter_set_cbv_remapper"),
             set_log: symbol!("dxil_spv_set_thread_log_callback"),
             set_root_constant_words: symbol!("dxil_spv_converter_set_root_constant_word_count"),
+            set_stage_input_remapper: Some(symbol!("dxil_spv_converter_set_stage_input_remapper")),
+            set_stage_output_remapper: Some(symbol!("dxil_spv_converter_set_stage_output_remapper")),
         })
     }
 }
@@ -709,6 +804,13 @@ pub fn convert(
             (api.set_sampler_remapper)(h.converter, sampler_remap, user);
             (api.set_uav_remapper)(h.converter, uav_remap, user);
             (api.set_cbv_remapper)(h.converter, cbv_remap, user);
+            OUTPUTS.with(|o| *o.borrow_mut() = (Vec::new(), 0));
+            if let (true, Some(set)) = (map.record_outputs, api.set_stage_output_remapper) {
+                set(h.converter, record_output, user);
+            }
+            if let (Some(_), Some(set)) = (&map.link_inputs, api.set_stage_input_remapper) {
+                set(h.converter, link_input, user);
+            }
         }
         let r = (api.run)(h.converter);
         if r != 0 {
@@ -845,6 +947,8 @@ mod tests {
             set_cbv_remapper: set_cbv,
             set_log,
             set_root_constant_words: set_words,
+            set_stage_input_remapper: None,
+            set_stage_output_remapper: None,
         }
     }
 
@@ -946,6 +1050,8 @@ mod tests {
             root_constant_words: 0,
             static_samplers: None,
             static_sampler_base: 0,
+            record_outputs: false,
+            link_inputs: None,
         }
     }
 

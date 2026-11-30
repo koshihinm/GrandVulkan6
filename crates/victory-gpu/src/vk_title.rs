@@ -308,8 +308,14 @@ pub(crate) fn make_graphics(
     };
     let mut modules = Vec::new();
     let mut graphics_stages = Vec::new();
-    let mut sampler_base = 0;
-    for ((host, &stage), &offset) in stages.iter().zip(&flags).zip(&offsets) {
+    // The pixel stage last: its inputs take the locations of the outputs of
+    // the same semantic in the stage before.
+    let mut order: Vec<usize> = (0..stages.len()).collect();
+    order.sort_by_key(|&i| stages[i].stage == HwStage::Ps);
+    let mut outputs: Option<Vec<spirv::IoLink>> = None;
+    let mut converted = Vec::new();
+    for i in order {
+        let (host, &stage, &offset) = (&stages[i], &flags[i], &offsets[i]);
         let mut map = binding_map(&plan, &mapped, heap.map(|_| crate::vk_heap::HEAP));
         for e in &mut map.entries {
             if e.class == spirv::Class::Cbv && e.space == USER_DATA_SPACE && e.register == 0 {
@@ -318,13 +324,25 @@ pub(crate) fn make_graphics(
         }
         if statics.is_some() && !host.static_samplers.is_empty() {
             map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
-            map.static_sampler_base = sampler_base;
+            // After the samplers of the stages before it.
+            map.static_sampler_base = stages[..i].iter().map(|h| h.static_samplers.len() as u32).sum();
         }
-        sampler_base += host.static_samplers.len() as u32;
+        let pixel = host.stage == HwStage::Ps;
+        map.record_outputs = !pixel;
+        if pixel {
+            map.link_inputs = outputs.clone();
+        }
         let words = spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| short(&format!("{:?}: {e}", host.stage)))?;
+        if !pixel {
+            outputs = Some(spirv::recorded_outputs());
+        }
         let module = gpu.create_shader_module(&words).map_err(|e| format!("{:?} module: {e:?}", host.stage))?;
+        converted.push((i, stage, module, GraphicsStage { host: host.clone(), push_offset: offset }));
+    }
+    converted.sort_by_key(|c| c.0);
+    for (_, stage, module, graphics_stage) in converted {
         modules.push((stage, module));
-        graphics_stages.push(GraphicsStage { host: host.clone(), push_offset: offset });
+        graphics_stages.push(graphics_stage);
     }
     let layout = gpu
         .create_layout_from_plan(

@@ -63,6 +63,8 @@ pub fn binding_map(plan: &Plan, mapped: &[Mapped], heap: Option<spirv::Heap>) ->
         root_constant_words: plan.push.map_or(0, |r| r.size / 4),
         static_samplers: None,
         static_sampler_base: 0,
+        record_outputs: false,
+        link_inputs: None,
     }
 }
 
