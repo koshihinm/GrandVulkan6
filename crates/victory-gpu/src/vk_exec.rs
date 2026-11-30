@@ -79,6 +79,10 @@ struct Exec {
     /// commands recorded before still use them.
     graveyard: Vec<Image>,
     dead_views: Vec<vk::ImageView>,
+    /// Texture uploads recorded since the last submission, and their
+    /// staging buffers: submitted ahead of the next submission's commands,
+    /// in the same batch, instead of one wait each.
+    uploads: Option<(crate::vk_gpu::VkCommandContext, Vec<crate::vk_memory::VkBuffer>)>,
     /// Resources whose image was replaced: the heap slots that name them
     /// are encoded again (their descriptors named the old image's views).
     stale: Vec<usize>,
@@ -320,6 +324,7 @@ impl Exec {
             refused: HashMap::new(),
             graveyard: Vec::new(),
             dead_views: Vec::new(),
+            uploads: None,
             stale: Vec::new(),
             stats: Stats::default(),
             views: HashMap::new(),
@@ -469,7 +474,13 @@ impl Exec {
         if staging.write(0, &linear).is_err() {
             return;
         }
-        let Ok(mut c) = gpu.create_command_context() else {
+        if self.uploads.is_none() {
+            let Ok(c) = gpu.create_command_context() else {
+                return;
+            };
+            self.uploads = Some((c, Vec::new()));
+        }
+        let Some((c, staged)) = self.uploads.as_mut() else {
             return;
         };
         Exec::prepare(&gpu.device, c.buffer, image);
@@ -482,16 +493,32 @@ impl Exec {
                 vk::ImageLayout::GENERAL,
                 &regions,
             );
-            if c.end().is_err() {
-                return;
-            }
         }
-        if gpu.submit_command_buffers(&[c.buffer]).is_ok() {
-            image.content = Some(hash);
-            image.writes[2] += 1;
-            self.stats.uploads += 1;
-            self.stats.uploaded_bytes += linear.len() as u64;
+        staged.push(staging);
+        image.content = Some(hash);
+        image.writes[2] += 1;
+        self.stats.uploads += 1;
+        self.stats.uploaded_bytes += linear.len() as u64;
+    }
+
+    /// The uploads recorded since the last submission, ended (with a
+    /// barrier making the copies visible to all that follows), and their
+    /// staging buffers, kept until the submission is done.
+    fn take_uploads(&mut self) -> Option<(crate::vk_gpu::VkCommandContext, Vec<crate::vk_memory::VkBuffer>)> {
+        let (mut c, staged) = self.uploads.take()?;
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        // SAFETY: recording since creation.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_pipeline_barrier2(c.buffer, &vk::DependencyInfo::default().memory_barriers(&barrier));
+            c.end().ok()?;
         }
+        Some((c, staged))
     }
 
     /// Resolves subresource `src_sub` of the multisampled `src` into
@@ -2290,9 +2317,14 @@ impl Exec {
         self.end_rendering(buffer, &mut open);
         // SAFETY: recording since creation.
         unsafe { commands.end()? };
+        // Uploads first, then the work, in one batch and one wait.
+        let uploads = self.take_uploads();
+        let mut batch: Vec<vk::CommandBuffer> = uploads.iter().map(|(c, _)| c.buffer).collect();
         if work {
-            gpu.submit_command_buffers(&[buffer])?;
+            batch.push(buffer);
         }
+        gpu.submit_command_buffers(&batch)?;
+        drop(uploads);
         // The card is done with what the submission used (it was waited for).
         for v in self.dead_views.drain(..) {
             // SAFETY: made on this device; nothing recorded uses it any more.
@@ -3704,6 +3736,10 @@ mod tests {
                 .unwrap();
         };
         let read = |exec: &mut Exec| -> Vec<u8> {
+            // The uploads recorded so far, submitted (as a run does).
+            if let Some((c, _staged)) = exec.take_uploads() {
+                gpu.submit_command_buffers(&[c.buffer]).unwrap();
+            }
             let image = exec.images.get(&(texture as usize)).unwrap();
             let out = exec
                 .allocator
