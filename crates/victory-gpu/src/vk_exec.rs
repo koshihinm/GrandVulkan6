@@ -239,8 +239,11 @@ impl Exec {
 
     /// Brings the image of the texture `resource` up to date with the
     /// texture's title memory, if the title writes it there (no render
-    /// target, depth or unordered access flag: what the card writes is not
-    /// in title memory) and it changed since the last upload: the memory
+    /// target or depth flag: what the card renders is not in title memory;
+    /// unordered-access textures upload too, as video planes the CPU fills
+    /// have that flag, and the card's own writes to them leave their title
+    /// memory, and so its hash, as it was) and it changed since the last
+    /// upload: the memory
     /// (console tiled layout) is detiled, every mip of every slice, into a
     /// staging buffer and copied into the image, in a submission of its own
     /// that runs before the one being recorded.
@@ -252,7 +255,7 @@ impl Exec {
         let gpu = self.gpu;
         let submissions = self.stats.submissions;
         let Some(image) = self.images.get_mut(&resource) else { return };
-        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL | vk_resource::FLAG_UNORDERED;
+        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL;
         if image.desc.flags & written != 0 || image.aspect != vk::ImageAspectFlags::COLOR {
             return;
         }
@@ -1136,7 +1139,7 @@ impl Exec {
     /// [`RELOOK`] submissions, up to [`RELOOK_BYTES`] of it per submission.
     fn relook(&mut self) {
         let due = self.stats.submissions.saturating_sub(RELOOK);
-        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL | vk_resource::FLAG_UNORDERED;
+        let written = vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL;
         let now = self.stats.submissions;
         // Hot images every submission, first; the others when due.
         let mut stale: Vec<(bool, u64, usize)> = self
