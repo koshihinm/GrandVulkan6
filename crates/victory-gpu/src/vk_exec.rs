@@ -71,6 +71,9 @@ struct Exec {
     /// The compute pipelines (shader hashes) the submission being made
     /// dispatched, for the error if it fails.
     ran: Vec<String>,
+    /// The submission's last dispatches: hash, groups, the root addresses
+    /// bound (by root slot), for the error if it fails.
+    last: Vec<String>,
 }
 
 /// A root argument, as the list set it.
@@ -152,6 +155,7 @@ impl Exec {
             bindings,
             pool,
             ran: Vec::new(),
+            last: Vec::new(),
         }
     }
 
@@ -262,6 +266,16 @@ impl Exec {
         self.memory = Some(memory);
         self.bindings = Some(bindings);
         self.stats.dispatched += 1;
+        let mut bound: Vec<(u32, u64)> = roots.iter().filter(|(_, r)| r.address != 0).map(|(&s, r)| (s, r.address)).collect();
+        bound.sort();
+        if self.last.len() >= 4 {
+            self.last.remove(0);
+        }
+        self.last.push(format!(
+            "{} groups {groups:?} roots {:?}",
+            compute.hash,
+            bound.iter().map(|(s, a)| format!("{s}:{a:#x}")).collect::<Vec<_>>()
+        ));
         if !self.ran.contains(&compute.hash) && self.ran.len() < 32 {
             self.ran.push(compute.hash.clone());
         }
@@ -646,6 +660,7 @@ pub(crate) fn execute(lists: &[This]) {
     }
     let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
     exec.ran.clear();
+    exec.last.clear();
     if let Err(e) = exec.run(&cmds) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         let ran = exec.ran.clone();
@@ -658,6 +673,25 @@ pub(crate) fn execute(lists: &[This]) {
             )
         });
         if e == vk::Result::ERROR_DEVICE_LOST && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(last_dispatches = ?exec.last, "what the failing submission's last dispatches were given");
+            match exec.gpu.fault_report() {
+                Some((description, addresses)) => {
+                    let memory = exec.memory.as_ref();
+                    let faults: Vec<String> = addresses
+                        .iter()
+                        .map(|&(kind, at, precision)| {
+                            let title = memory.and_then(|m| m.title_address_of(at));
+                            format!("{kind:?} at {at:#x} (+-{precision:#x}) = {}", title.map_or("no title memory import".to_owned(), |t| format!("title {t:#x}")))
+                        })
+                        .collect();
+                    tracing::error!(description, ?faults, "the device's fault report");
+                }
+                None => tracing::error!("no fault report from the device (VK_EXT_device_fault not offered)"),
+            }
+            if let Some(memory) = exec.memory.as_ref() {
+                let windows: Vec<String> = memory.windows().iter().map(|(b, l, d)| format!("title {b:#x}+{l:#x} at card {d:#x}")).collect();
+                tracing::error!(imports = ?windows, "title memory imported at the time");
+            }
             quarantine(&exec.ran);
         }
     }
@@ -674,17 +708,61 @@ fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2
     Some((image.handle(), vk::Extent2D { width: image.extent.width, height: image.extent.height }, image.format))
 }
 
+/// Bytes per texel (per block for compressed formats) of `format`, for
+/// telling size classes apart; 0 if not known.
+fn texel_bytes(format: vk::Format) -> u32 {
+    use vk::Format as F;
+    match format {
+        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT => 1,
+        F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R16_SFLOAT | F::R16_UNORM | F::R16_SNORM
+        | F::R16_UINT | F::R16_SINT | F::D16_UNORM | F::R5G6B5_UNORM_PACK16 | F::A1R5G5B5_UNORM_PACK16
+        | F::B4G4R4A4_UNORM_PACK16 => 2,
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::R8G8B8A8_UINT | F::R8G8B8A8_SNORM | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32
+        | F::B10G11R11_UFLOAT_PACK32 | F::E5B9G9R9_UFLOAT_PACK32 | F::R16G16_SFLOAT | F::R16G16_UNORM
+        | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT
+        | F::D32_SFLOAT | F::D24_UNORM_S8_UINT => 4,
+        F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT
+        | F::R16G16B16A16_SINT | F::R32G32_SFLOAT | F::R32G32_UINT | F::R32G32_SINT | F::D32_SFLOAT_S8_UINT
+        | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        F::R32G32B32_SFLOAT | F::R32G32B32_UINT | F::R32G32B32_SINT => 12,
+        F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::BC2_UNORM_BLOCK
+        | F::BC2_SRGB_BLOCK | F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK | F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK | F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => 16,
+        _ => 0,
+    }
+}
+
 impl Images for Exec {
-    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32) -> Option<vk::ImageView> {
+    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView> {
         let gpu = self.gpu;
-        let (handle, own_format, all_mips, depth, layers, own_aspect, ready) = {
+        let (handle, own_format, all_mips, depth, layers, own_aspect, ready, flags) = {
             let i = self.image(resource as This)?;
-            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready)
+            (i.handle(), i.format, i.mips, i.extent.depth, i.layers, i.aspect, i.ready, i.desc.flags)
         };
-        let format = if format == 0 { own_format } else { vk_resource::format(format).unwrap_or(own_format) };
+        // A view's format must be of the image's size class: another is the
+        // image's own.
+        let format = match vk_resource::format(format) {
+            Some(f) if format != 0 && texel_bytes(f) == texel_bytes(own_format) => f,
+            _ => own_format,
+        };
+        // Storage needs the unordered-access flag (the image's usage) and a
+        // format that can be a storage image; sampling, no deny-shader flag.
+        if storage {
+            if flags & vk_resource::FLAG_UNORDERED == 0 {
+                return None;
+            }
+            // SAFETY: a plain query.
+            let features = unsafe { gpu.instance.get_physical_device_format_properties(gpu.physical_device, format) }.optimal_tiling_features;
+            if !features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+                return None;
+            }
+        } else if flags & vk_resource::FLAG_DENY_SHADER != 0 {
+            return None;
+        }
         let mip = mip.min(all_mips - 1);
         let mips = mips.min(all_mips - mip).max(1);
-        let key = (ash::vk::Handle::as_raw(handle) as usize, format, mip, mips);
+        let key = (ash::vk::Handle::as_raw(handle) as usize | usize::from(storage) << 63, format, mip, mips);
         if let Some(&v) = self.views.get(&key) {
             return Some(v);
         }

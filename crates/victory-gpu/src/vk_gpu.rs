@@ -37,6 +37,12 @@ pub struct Gpu {
     /// bounds-checked buffer access: a shader reading a descriptor slot the
     /// title never wrote reads zeros instead of faulting the card.
     pub null_descriptors: bool,
+    /// Whether `VK_EXT_device_fault` was enabled: a lost device can say what
+    /// faulted ([`Gpu::fault_report`]).
+    pub device_fault: bool,
+    /// Whether buffer device addresses were enabled (each title memory
+    /// import knows its range on the card, to match a fault's address).
+    pub device_addresses: bool,
 }
 
 // SAFETY: Vulkan handles are plain values and the dispatch tables are
@@ -187,6 +193,20 @@ impl Gpu {
         if null_descriptors {
             extensions.push(ash::ext::robustness2::NAME.as_ptr());
         }
+        let mut offered_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let mut offered_address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        {
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut offered_fault).push_next(&mut offered_address);
+            // SAFETY: a plain query; the chain lives through the call.
+            unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+        }
+        let device_fault = has(&available, ash::ext::device_fault::NAME) && offered_fault.device_fault == vk::TRUE;
+        let device_addresses = offered_address.buffer_device_address == vk::TRUE;
+        if device_fault {
+            extensions.push(ash::ext::device_fault::NAME.as_ptr());
+        }
+        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(device_fault);
+        let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(device_addresses);
         let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
             .null_descriptor(null_descriptors)
             .robust_buffer_access2(null_descriptors);
@@ -218,13 +238,15 @@ impl Gpu {
             .enabled_features(&base_features)
             .push_next(&mut indexing)
             .push_next(&mut enabled_13)
-            .push_next(&mut robust);
+            .push_next(&mut robust)
+            .push_next(&mut fault)
+            .push_next(&mut address);
         // SAFETY: the description and what it points to live through the call.
         let device =
             unsafe { instance.create_device(physical_device, &info, None) }.map_err(|e| GpuError::Vk("vkCreateDevice", e))?;
         // SAFETY: the family and index were asked for at creation.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import, null_descriptors })
+        Ok(Gpu { entry, instance, physical_device, device, family, queue: Mutex::new(queue), name, descriptor_indexing, swapchain, host_import, null_descriptors, device_fault, device_addresses })
     }
 
     /// Bytes of the device's own memory (the largest device-local heap).
@@ -237,6 +259,40 @@ impl Gpu {
             .map(|h| h.size)
             .max()
             .unwrap_or(0)
+    }
+
+    /// What the driver says faulted, after the device was lost: the faulting
+    /// addresses (with their kind) and the vendor's descriptions; `None`
+    /// without `VK_EXT_device_fault` or if it says nothing.
+    pub fn fault_report(&self) -> Option<(String, Vec<(vk::DeviceFaultAddressTypeEXT, u64, u64)>)> {
+        if !self.device_fault {
+            return None;
+        }
+        let loader = ash::ext::device_fault::Device::new(&self.instance, &self.device);
+        let get = loader.fp().get_device_fault_info_ext;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        // SAFETY: a count query.
+        unsafe { get(self.device.handle(), &mut counts, std::ptr::null_mut()) }.result().ok()?;
+        let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendor = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        counts.vendor_binary_size = 0;
+        let mut info = vk::DeviceFaultInfoEXT {
+            p_address_infos: addresses.as_mut_ptr(),
+            p_vendor_infos: vendor.as_mut_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: arrays as long as the counts say.
+        unsafe { get(self.device.handle(), &mut counts, &mut info) }.result().ok()?;
+        let text = |chars: &[std::ffi::c_char]| {
+            let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let mut description = text(&info.description);
+        for v in &vendor {
+            description.push_str(&format!("; {} (code {:#x}, data {:#x})", text(&v.description), v.vendor_fault_code, v.vendor_fault_data));
+        }
+        let addresses = addresses.iter().map(|a| (a.address_type, a.reported_address, a.address_precision)).collect();
+        Some((description, addresses))
     }
 
     /// Submits `info` to the queue, signalling `fence`.

@@ -33,9 +33,10 @@ const BATCH: usize = 4096;
 /// What a texture view needs of its image (`vk_exec` answers).
 pub(crate) trait Images {
     /// An image view of the texture `resource` as `format` (`DXGI_FORMAT`,
-    /// 0: the resource's own) from `mip`, `mips` levels; `None` if it has
-    /// no image.
-    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32) -> Option<vk::ImageView>;
+    /// 0: the resource's own) from `mip`, `mips` levels, for sampling or
+    /// (`storage`) for storage; `None` if it has no image or cannot be
+    /// viewed so.
+    fn view_of(&mut self, resource: usize, format: u32, mip: u32, mips: u32, storage: bool) -> Option<vk::ImageView>;
 }
 
 pub(crate) struct Bindings {
@@ -302,7 +303,7 @@ impl Bindings {
             (Some(d), true) => (d[0], d[2], 1),
             (None, _) => (0, 0, u32::MAX),
         };
-        match images.view_of(resource, format, mip, mips) {
+        match images.view_of(resource, format, mip, mips, unordered) {
             Some(view) => Encoded::Image(if unordered { HeapSlot::StorageImage } else { HeapSlot::SampledImage }, view),
             None => Encoded::Null,
         }

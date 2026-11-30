@@ -30,6 +30,8 @@ struct Import {
     len: u64,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
+    /// The buffer's address on the card (0 without device addresses).
+    device_address: u64,
 }
 
 /// The title's memory imported so far.
@@ -150,6 +152,7 @@ impl TitleMemory {
             | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = if self.gpu.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let info = vk::BufferCreateInfo::default().size(len).usage(usage).push_next(&mut external);
         // SAFETY: plain creation.
         let buffer = unsafe { device.create_buffer(&info, None)? };
@@ -164,10 +167,14 @@ impl TitleMemory {
         let mut imported = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(kind)
             .host_pointer(base as *mut std::ffi::c_void);
-        let alloc = vk::MemoryAllocateInfo::default()
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(len)
             .memory_type_index(memory_type)
             .push_next(&mut imported);
+        if self.gpu.device_addresses {
+            alloc = alloc.push_next(&mut flags);
+        }
         // SAFETY: the pointer is aligned, committed and stays so (title memory).
         let memory = match unsafe { device.allocate_memory(&alloc, None) } {
             Ok(m) => m,
@@ -184,7 +191,27 @@ impl TitleMemory {
             }
             return Err(e);
         }
-        Ok(Import { base, len, memory, buffer })
+        let device_address = if self.gpu.device_addresses {
+            // SAFETY: the buffer is bound and made for device addresses.
+            unsafe { device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) }
+        } else {
+            0
+        };
+        Ok(Import { base, len, memory, buffer, device_address })
+    }
+
+    /// Which import holds the card address `at`: as a title memory address,
+    /// for a fault report; `None` if none does (or addresses are unknown).
+    pub fn title_address_of(&self, at: u64) -> Option<u64> {
+        self.imports
+            .iter()
+            .find(|i| i.device_address != 0 && (i.device_address..i.device_address + i.len).contains(&at))
+            .map(|i| i.base + (at - i.device_address))
+    }
+
+    /// The imports as `(title base, length, card address)`, for a report.
+    pub fn windows(&self) -> Vec<(u64, u64, u64)> {
+        self.imports.iter().map(|i| (i.base, i.len, i.device_address)).collect()
     }
 
     /// Bytes imported so far.
