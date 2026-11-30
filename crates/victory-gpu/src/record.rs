@@ -49,7 +49,7 @@ pub(crate) enum Cmd {
     Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
     DrawIndexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch { x: u32, y: u32, z: u32 },
-    DispatchMesh { x: u32 },
+    DispatchMesh { x: u32, y: u32, z: u32 },
     /// A mesh dispatch whose group count is the dword at `address` (title
     /// memory, written by the card).
     DispatchMeshIndirect { address: u64 },
@@ -176,14 +176,14 @@ pub(crate) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
     crate::list::count_dispatch();
     record(this, Cmd::Dispatch { x, y, z });
 }
-pub(crate) extern "system" fn dispatch_mesh(this: This, x: u32, _y: u32, _z: u32) {
+pub(crate) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     crate::list::count_draw();
-    record(this, Cmd::DispatchMesh { x });
+    record(this, Cmd::DispatchMesh { x, y, z });
 }
 pub(crate) extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, indirect: u64, _payload: u64) {
     crate::list::count_draw();
     if indirect == 0 {
-        record(this, Cmd::DispatchMesh { x });
+        record(this, Cmd::DispatchMesh { x, y: 1, z: 1 });
     } else {
         record(this, Cmd::DispatchMeshIndirect { address: indirect });
     }

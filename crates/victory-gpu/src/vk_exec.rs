@@ -204,6 +204,8 @@ enum Call {
     },
     Mesh {
         x: u32,
+        y: u32,
+        z: u32,
     },
     /// Groups: the dword at this title address.
     MeshIndirect {
@@ -1384,9 +1386,14 @@ impl Exec {
                         );
                     }
                 }
-                Call::Mesh { x } => {
+                Call::Mesh { x, y, z } => {
                     if let Some(mesh) = &self.mesh {
-                        mesh.cmd_draw_mesh_tasks(buffer, x.min(1 << 22), 1, 1);
+                        // Within the smallest limits the extension allows
+                        // (2^22 groups in all, 2^16 - 1 a dimension).
+                        let (x, y, z) = (x.min(65535), y.min(65535), z.min(65535));
+                        let z = z.min((1 << 22) / (x.max(1) * y.max(1)).min(1 << 22));
+                        let y = y.min((1 << 22) / x.max(1));
+                        mesh.cmd_draw_mesh_tasks(buffer, x, y, z);
                     }
                 }
                 Call::MeshIndirect { .. } => {
@@ -2256,7 +2263,7 @@ impl Exec {
                             base,
                             first_instance,
                         },
-                        Cmd::DispatchMesh { x } => Call::Mesh { x },
+                        Cmd::DispatchMesh { x, y, z } => Call::Mesh { x, y, z },
                         Cmd::DispatchMeshIndirect { address } => Call::MeshIndirect { address },
                         _ => unreachable!(),
                     };
