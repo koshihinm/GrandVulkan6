@@ -286,6 +286,102 @@ impl Exec {
         }
     }
 
+    /// Copies `len` bytes of title memory from `src` to `dst` on the card
+    /// (both imported); `false` if either is not, or the ranges overlap in
+    /// one import.
+    fn copy_memory(&mut self, buffer: vk::CommandBuffer, dst: u64, src: u64, len: u64) -> bool {
+        let Some(memory) = self.memory.as_mut() else { return false };
+        if len == 0 {
+            return false;
+        }
+        let (Some((s, s_off, s_len)), Some((d, d_off, d_len))) = (memory.buffer(src, len), memory.buffer(dst, len)) else { return false };
+        if s_len < len || d_len < len || (s == d && s_off < d_off + len && d_off < s_off + len) {
+            return false;
+        }
+        let region = vk::BufferCopy { src_offset: s_off, dst_offset: d_off, size: len };
+        // SAFETY: recording; both ranges lie in live imports.
+        unsafe { self.gpu.device.cmd_copy_buffer(buffer, s, d, &[region]) };
+        self.stats.copies += 1;
+        true
+    }
+
+    /// A copy between subresource `sub` of `texture` and the buffer
+    /// footprint at `address` (format, width, height, depth, row pitch):
+    /// into the texture at `at` from the footprint (box `area` of it), or
+    /// out of it (box `area` of the texture) into the footprint at `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_footprint(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        to_texture: bool,
+        texture: usize,
+        sub: u32,
+        address: u64,
+        footprint: [u32; 5],
+        at: [u32; 3],
+        area: Option<[u32; 6]>,
+    ) -> bool {
+        let [format, width, height, depth, pitch] = footprint;
+        let Some((bytes, block)) = crate::resource::element(format) else { return false };
+        let block = block.max(1) as u32;
+        let Some(image) = self.image(texture as This) else { return false };
+        // One aspect: the depth of a depth-stencil image.
+        let aspect = if image.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { image.aspect };
+        if u64::from(texel_bytes(image.format)) != bytes && aspect == vk::ImageAspectFlags::COLOR {
+            return false;
+        }
+        let (mip, layer) = (sub % image.mips, (sub / image.mips) % image.layers);
+        let mip_size = vk::Extent3D {
+            width: (image.extent.width >> mip).max(1),
+            height: (image.extent.height >> mip).max(1),
+            depth: (image.extent.depth >> mip).max(1),
+        };
+        let rows = height.div_ceil(block);
+        let size = u64::from(pitch) * u64::from(rows) * u64::from(depth.max(1));
+        // Where in the footprint, and the box: the footprint's (into the
+        // texture) or the texture's (out of it).
+        let (corner, mut extent, image_at) = match (to_texture, area) {
+            (true, Some([l, t, f, r, b, k])) => ([l, t, f], [r.saturating_sub(l), b.saturating_sub(t), k.saturating_sub(f)], at),
+            (true, None) => ([0; 3], [width, height, depth.max(1)], at),
+            (false, Some([l, t, f, r, b, k])) => (at, [r.saturating_sub(l), b.saturating_sub(t), k.saturating_sub(f)], [l, t, f]),
+            (false, None) => (at, [mip_size.width, mip_size.height, mip_size.depth], [0; 3]),
+        };
+        extent[0] = extent[0].min(mip_size.width.saturating_sub(image_at[0]));
+        extent[1] = extent[1].min(mip_size.height.saturating_sub(image_at[1]));
+        extent[2] = extent[2].min(mip_size.depth.saturating_sub(image_at[2]));
+        if extent.contains(&0) {
+            return false;
+        }
+        let start = u64::from(corner[2]) * u64::from(pitch) * u64::from(rows)
+            + u64::from(corner[1] / block) * u64::from(pitch)
+            + u64::from(corner[0] / block) * bytes;
+        let Some(memory) = self.memory.as_mut() else { return false };
+        let Some((b, offset, available)) = memory.buffer(address, size) else { return false };
+        let offset = offset + start;
+        if available < size || offset % bytes.max(4) != 0 || !u64::from(pitch).is_multiple_of(bytes) {
+            return false;
+        }
+        let image = self.images.get_mut(&texture).expect("made above");
+        Self::prepare(&self.gpu.device, buffer, image);
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .buffer_row_length((u64::from(pitch) / bytes) as u32 * block)
+            .buffer_image_height(rows * block)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(mip).base_array_layer(layer).layer_count(1))
+            .image_offset(vk::Offset3D { x: image_at[0] as i32, y: image_at[1] as i32, z: image_at[2] as i32 })
+            .image_extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
+        // SAFETY: recording; the image is in GENERAL, the region inside it and the import.
+        unsafe {
+            if to_texture {
+                self.gpu.device.cmd_copy_buffer_to_image(buffer, b, image.handle(), vk::ImageLayout::GENERAL, &[region]);
+            } else {
+                self.gpu.device.cmd_copy_image_to_buffer(buffer, image.handle(), vk::ImageLayout::GENERAL, b, &[region]);
+            }
+        }
+        self.stats.copies += 1;
+        true
+    }
+
     /// Ends the render scope `open`, if one is.
     fn end_rendering(&self, buffer: vk::CommandBuffer, open: &mut Option<Open>) {
         if open.take().is_some() {
@@ -722,7 +818,14 @@ impl Exec {
             // Work outside draws ends the render scope.
             if matches!(
                 cmd,
-                Cmd::ClearRtv { .. } | Cmd::ClearDsv { .. } | Cmd::CopyResource { .. } | Cmd::CopyTexture { .. } | Cmd::Barrier | Cmd::Dispatch { .. }
+                Cmd::ClearRtv { .. }
+                    | Cmd::ClearDsv { .. }
+                    | Cmd::CopyResource { .. }
+                    | Cmd::CopyTexture { .. }
+                    | Cmd::CopyMemory { .. }
+                    | Cmd::CopyFootprint { .. }
+                    | Cmd::Barrier
+                    | Cmd::Dispatch { .. }
             ) {
                 self.end_rendering(buffer, &mut open);
             }
@@ -796,6 +899,16 @@ impl Exec {
                 }
                 Cmd::CopyTexture { dst, dst_sub, src, src_sub, at, area } => {
                     if self.copy(buffer, *dst, *dst_sub, *src, *src_sub, *at, *area, false) {
+                        work = true;
+                    }
+                }
+                Cmd::CopyMemory { dst, src, len } => {
+                    if self.copy_memory(buffer, *dst, *src, *len) {
+                        work = true;
+                    }
+                }
+                Cmd::CopyFootprint { to_texture, texture, sub, address, footprint, at, area } => {
+                    if self.copy_footprint(buffer, *to_texture, *texture, *sub, *address, *footprint, *at, *area) {
                         work = true;
                     }
                 }
@@ -1596,6 +1709,51 @@ mod tests {
         exec.relook();
         assert_eq!(exec.stats.uploads, 2);
         assert_eq!(read(&mut exec), picture(9));
+    }
+
+    /// Buffer copies and copies between buffer footprints and a texture
+    /// run on the card over title memory: bytes to a second buffer, those
+    /// into a render target's 8x8 box at (4, 4), the box out into a third.
+    #[test]
+    fn footprint_and_buffer_copies_run_over_title_memory() {
+        let Some(gpu) = Gpu::headless() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut exec = Exec::new(gpu);
+        if exec.memory.is_none() {
+            eprintln!("no host import; skipped");
+            return;
+        }
+        let (a, b, c) = (crate::resource::test_buffer(1 << 16), crate::resource::test_buffer(1 << 16), crate::resource::test_buffer(1 << 16));
+        let at = |r| crate::resource::buffer_bytes(r).unwrap().0 as u64;
+        let picture: Vec<u8> = (0..8 * 256).map(|i| (i % 251) as u8).collect();
+        // SAFETY: inside the 64 KiB buffer.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), at(a) as *mut u8, picture.len()) };
+        let texture = crate::resource::test_texture(16, 16, 28, vk_resource::FLAG_RENDER_TARGET);
+        // R8G8B8A8_UNORM, 8x8, rows of 256 bytes.
+        let footprint = [28, 8, 8, 1, 256];
+        exec.run(&[
+            Cmd::CopyMemory { dst: at(b), src: at(a), len: picture.len() as u64 },
+            Cmd::Barrier,
+            Cmd::CopyFootprint { to_texture: true, texture: texture as usize, sub: 0, address: at(b), footprint, at: [4, 4, 0], area: None },
+            Cmd::Barrier,
+            Cmd::CopyFootprint {
+                to_texture: false,
+                texture: texture as usize,
+                sub: 0,
+                address: at(c),
+                footprint,
+                at: [0; 3],
+                area: Some([4, 4, 0, 12, 12, 1]),
+            },
+        ])
+        .unwrap();
+        assert_eq!(exec.stats.copies, 3);
+        for row in 0..8 {
+            // SAFETY: inside the buffer; the card is done (waited for).
+            let got = unsafe { std::slice::from_raw_parts((at(c) + row * 256) as *const u8, 32) };
+            let start = (row * 256) as usize;
+            assert_eq!(got, &picture[start..start + 32], "row {row}");
+        }
     }
 
     /// A title render target, cleared through a recorded

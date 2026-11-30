@@ -361,7 +361,10 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
-
+    /// Format, width, height, depth, row pitch.
+    pub(crate) fn words(&self) -> [u32; 5] {
+        [self.format, self.width, self.height, self.depth, self.row_pitch]
+    }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 

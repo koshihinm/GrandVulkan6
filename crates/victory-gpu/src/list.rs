@@ -340,7 +340,8 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    let _ = (this, dst, dst_offset, src, src_offset, len);
+    let (Some((d, _)), Some((s, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else { return };
+    crate::record::record(this, crate::record::Cmd::CopyMemory { dst: d as u64 + dst_offset, src: s as u64 + src_offset, len });
 }
 
 
@@ -379,11 +380,6 @@ extern "system" fn copy_texture_region(
     let (Some(dst), Some(src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
         return;
     };
-    // shortcut: texture to texture only; copies from or to a buffer
-    // footprint (type 1) need title memory on the card.
-    if dst.kind != 0 || src.kind != 0 {
-        return;
-    }
     // A subresource index is the first word of the location's union.
     let sub = |l: &CopyLocation| {
         // SAFETY: the union starts with the index for type 0.
@@ -391,6 +387,30 @@ extern "system" fn copy_texture_region(
     };
     // SAFETY: the title passes a box or null.
     let area = unsafe { source_box.as_ref() }.copied();
+    // A buffer footprint (type 1) on one side: the buffer's title memory.
+    let placed = |l: &CopyLocation| crate::resource::buffer_bytes(l.resource).map(|(p, _)| p as u64 + l.footprint.offset);
+    match (dst.kind, src.kind) {
+        (0, 0) => {}
+        (0, 1) | (1, 0) => {
+            let to_texture = dst.kind == 0;
+            let (texture, buffer) = if to_texture { (dst, src) } else { (src, dst) };
+            let Some(address) = placed(buffer) else { return };
+            crate::record::record(
+                this,
+                crate::record::Cmd::CopyFootprint {
+                    to_texture,
+                    texture: texture.resource as usize,
+                    sub: sub(texture),
+                    address,
+                    footprint: buffer.footprint.words(),
+                    at: [x, y, z],
+                    area,
+                },
+            );
+            return;
+        }
+        _ => return,
+    }
     crate::record::record(
         this,
         crate::record::Cmd::CopyTexture {
@@ -439,7 +459,7 @@ extern "system" fn resolve(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    let _ = (this, dst, src, len);
+    crate::record::record(this, crate::record::Cmd::CopyMemory { dst, src, len });
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.

@@ -45,6 +45,13 @@ pub(crate) enum Cmd {
     /// Texture to texture: subresources, destination origin, source box
     /// (`left, top, front, right, bottom, back`; `None`: all of it).
     CopyTexture { dst: usize, dst_sub: u32, src: usize, src_sub: u32, at: [u32; 3], area: Option<[u32; 6]> },
+    /// Bytes of title memory to title memory (buffer copies).
+    CopyMemory { dst: u64, src: u64, len: u64 },
+    /// Between a texture's subresource and a buffer footprint in title
+    /// memory at `address` (format, width, height, depth, row pitch): into
+    /// the texture at `at`, or (`to_texture` false) out of it into the
+    /// footprint at `at`; `area` the source box.
+    CopyFootprint { to_texture: bool, texture: usize, sub: u32, address: u64, footprint: [u32; 5], at: [u32; 3], area: Option<[u32; 6]> },
     /// A resource barrier: the work before is done before the work after.
     Barrier,
 }
