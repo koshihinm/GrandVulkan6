@@ -867,6 +867,18 @@ pub(crate) fn placed_texture(address: u64, words: &[u32; 14]) -> Option<This> {
     if address == 0 || desc.dimension == BUFFER || footprint(&desc).is_none() {
         return None;
     }
+    // A texture the title made an object for at that address, of the same
+    // size: that one (its image holds what the GPU wrote).
+    if let Some(&made) = textures_at().get(&address) {
+        let d = resource(made as This).desc;
+        if d.dimension == desc.dimension
+            && d.width == desc.width
+            && d.height == desc.height
+            && d.depth_or_array_size == desc.depth_or_array_size
+        {
+            return Some(made as This);
+        }
+    }
     let mut placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&at) = placed.get(&address) {
         let r = at as *mut Resource;
@@ -978,8 +990,28 @@ fn hand_out_resource(
         heap_flags,
         backing,
     });
+    let texture = (desc.dimension != BUFFER).then(|| resource.data() as u64);
     // The host copy waits for the texture's first use ([`Hosted`]).
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if let Some(address) = texture
+        && hr == S_OK
+        && !out.is_null()
+    {
+        // SAFETY: the object was just handed out there.
+        let made = unsafe { *out };
+        textures_at().insert(address, made as usize);
+    }
+    hr
+}
+
+/// The textures the title made resource objects for, by their memory's
+/// address: a placed view of that memory names the same texture (the
+/// image draws and dispatches write), not a copy of its memory.
+static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn textures_at() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, usize>> {
+    TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 
@@ -1202,6 +1234,15 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    // The last reference: the texture leaves the by-address list first.
+    // SAFETY: `this` is one of our resources.
+    if unsafe { &*this }.refs.load(std::sync::atomic::Ordering::Acquire) == 1 {
+        let address = resource(this).data() as u64;
+        let mut at = textures_at();
+        if at.get(&address) == Some(&(this as usize)) {
+            at.remove(&address);
+        }
+    }
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
@@ -1406,6 +1447,42 @@ mod tests {
         assert_ne!(placed_texture(address + 0x10000, &words), Some(a));
         words[0] = BUFFER;
         assert_eq!(placed_texture(address + 0x20000, &words), None);
+    }
+
+    /// A placed view of a texture's own memory names that texture.
+    #[test]
+    fn a_placed_view_of_a_made_texture_names_it() {
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let mut texture: This = std::ptr::null();
+        let hr = create_committed(
+            std::ptr::null(),
+            &PROPERTIES,
+            0,
+            &desc,
+            0,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut texture,
+        );
+        assert_eq!(hr, S_OK);
+        let address = resource(texture).data() as u64;
+        // SAFETY: both are 56 plain bytes.
+        let words: [u32; 14] = unsafe { std::mem::transmute(desc) };
+        assert_eq!(placed_texture(address, &words), Some(texture));
+        resource_release(texture);
+        assert!(textures_at().get(&address).is_none());
     }
 
     type Release = extern "system" fn(This) -> u32;

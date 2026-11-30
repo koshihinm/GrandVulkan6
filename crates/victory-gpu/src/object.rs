@@ -44,7 +44,7 @@ pub struct Object {
     functions: *const *const (),
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
-    refs: AtomicU32,
+    pub(crate) refs: AtomicU32,
 }
 // SAFETY: the table is static and immutable; the count is atomic.
 unsafe impl Sync for Object {}
