@@ -194,7 +194,7 @@ impl Bindings {
             self.view_heap = Some(heap);
         }
         let limit = if heap.samplers { self.sampler_count } else { self.views };
-        let count = heap.count.min(limit);
+        let count = heap.count.min(self.usable(heap.samplers));
         self.encode(heap, 0..count, memory, images);
         // The arrays' elements past the heap's slots: null (or the plain
         // sampler), so no index a shader computes reads an unwritten one.
@@ -217,7 +217,7 @@ impl Bindings {
 
     /// Encodes `slots` of `heap` from their records.
     fn encode(&mut self, heap: VisibleHeap, slots: impl Iterator<Item = u32>, memory: &mut TitleMemory, images: &mut dyn Images) {
-        let limit = if heap.samplers { self.sampler_count } else { self.views };
+        let limit = self.usable(heap.samplers);
         let before = self.encoded;
         let mut pending: Vec<(u32, Encoded)> = Vec::with_capacity(BATCH);
         for i in slots.filter(|&i| i < limit) {
@@ -241,6 +241,13 @@ impl Bindings {
         }
         self.write(&pending);
         let _ = before;
+    }
+
+    /// The slots a title heap may fill: every sampler; every view but the
+    /// last, which stays null (translated shaders clamp view indices to it,
+    /// `victory_shader::emit::set_view_heap_limit`).
+    fn usable(&self, samplers: bool) -> u32 {
+        if samplers { self.sampler_count } else { self.views.saturating_sub(1) }
     }
 
     /// Elements of each array of the resource set.

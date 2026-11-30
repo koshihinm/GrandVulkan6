@@ -1751,6 +1751,9 @@ mod tests {
         let made = gpu
             .create_compute_from_host_shader(&api, &shader, false, limits.max_push_constants_size, crate::vk_heap::layouts(gpu))
             .unwrap_or_else(|e| panic!("{e}"));
+        // View heap indices are clamped to the arrays' last (null) element.
+        let views = crate::vk_heap::layouts(gpu).unwrap().views;
+        assert_eq!(victory_shader::emit::view_heap_limit(), views - 1);
         let pipeline = 0x5eed_0001usize;
         crate::vk_title::register(pipeline, crate::vk_title::Compute { pipeline: made, host: shader.clone(), hash: "test".into() });
 

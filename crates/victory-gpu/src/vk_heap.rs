@@ -171,7 +171,13 @@ pub fn layouts(gpu: &'static Gpu) -> Option<&'static HeapLayouts> {
     static LAYOUTS: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
     let mut all = LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
     *all.get_or_insert_with(Made::new).entry(vk::Handle::as_raw(gpu.device.handle())).or_insert_with(|| match gpu.create_heap_layouts() {
-        Ok(layouts) => layouts.map(|l| &*Box::leak(Box::new(l))),
+        Ok(layouts) => layouts.map(|l| {
+            // Shaders translated from now on clamp view heap indices to the
+            // arrays' last element, kept null: an index a shader computes
+            // past the arrays would read a descriptor that is not there.
+            victory_shader::emit::set_view_heap_limit(l.views.saturating_sub(1));
+            &*Box::leak(Box::new(l))
+        }),
         Err(e) => {
             tracing::warn!("no Vulkan descriptor heap layouts ({e:?}): heap accesses are refused");
             None
