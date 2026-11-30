@@ -80,3 +80,4 @@ Thumbs.db
 # The working notes of this fork (measurements, what was tried): kept locally,
 # never in a release.
 /internal/
+vulkan-quarantine.txt

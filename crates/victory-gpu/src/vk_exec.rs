@@ -582,20 +582,53 @@ fn whole(image: &Image) -> vk::ImageSubresourceRange {
         .layer_count(vk::REMAINING_ARRAY_LAYERS)
 }
 
-/// `VICTORY_VK_DISPATCH_SKIP=<hash>,...`: compute pipelines (by shader hash,
-/// as the log names them) whose dispatches are left out.
+/// The quarantine: compute pipelines (by shader hash) whose submission lost
+/// the device in an earlier run, one per line, left out from then on.
+/// `VICTORY_VK_QUARANTINE` names the file (default `vulkan-quarantine.txt`
+/// in the working directory); delete it to try them all again.
+fn quarantine_file() -> std::path::PathBuf {
+    std::env::var_os("VICTORY_VK_QUARANTINE").map_or_else(|| "vulkan-quarantine.txt".into(), Into::into)
+}
+
+/// `VICTORY_VK_DISPATCH_SKIP=<hash>,...` and the quarantine: compute
+/// pipelines (by shader hash, as the log names them) whose dispatches are
+/// left out.
 fn skipped(hash: &str) -> bool {
     static SKIP: OnceLock<Vec<String>> = OnceLock::new();
     SKIP.get_or_init(|| {
-        std::env::var("VICTORY_VK_DISPATCH_SKIP")
+        let quarantined = std::fs::read_to_string(quarantine_file()).unwrap_or_default();
+        let skip: Vec<String> = std::env::var("VICTORY_VK_DISPATCH_SKIP")
             .unwrap_or_default()
             .split(',')
+            .chain(quarantined.lines())
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
-            .collect()
+            .collect();
+        if !skip.is_empty() {
+            tracing::info!(pipelines = skip.len(), file = %quarantine_file().display(), "compute pipelines left out (quarantined or skipped)");
+        }
+        skip
     })
     .iter()
     .any(|h| hash.starts_with(h.as_str()))
+}
+
+/// Adds the compute pipelines of a submission that lost the device to the
+/// quarantine, when they are few enough to blame.
+fn quarantine(hashes: &[String]) {
+    if hashes.is_empty() || hashes.len() > 4 {
+        return;
+    }
+    use std::io::Write;
+    let added = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(quarantine_file())
+        .and_then(|mut f| hashes.iter().try_for_each(|h| writeln!(f, "{h}")));
+    match added {
+        Ok(()) => tracing::error!(?hashes, file = %quarantine_file().display(), "quarantined: the next run leaves these compute pipelines out"),
+        Err(e) => tracing::warn!("the quarantine could not be written ({e})"),
+    }
 }
 
 /// Set once the device is lost: nothing more is recorded.
@@ -624,8 +657,8 @@ pub(crate) fn execute(lists: &[This]) {
                 "a Vulkan submission failed ({e:?}); the compute pipelines it dispatched (by shader hash; VICTORY_VK_DISPATCH_SKIP leaves some out, VICTORY_VK_DISPATCH=0 all)"
             )
         });
-        if e == vk::Result::ERROR_DEVICE_LOST {
-            LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+        if e == vk::Result::ERROR_DEVICE_LOST && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            quarantine(&exec.ran);
         }
     }
 }
