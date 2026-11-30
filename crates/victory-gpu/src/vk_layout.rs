@@ -105,9 +105,12 @@ impl Gpu {
     ///   created with ([`DEFAULT_MAX_UNBOUNDED`]); it must not be over the
     ///   device's update-after-bind limit for the type.
     /// * `max_push_constants` is the device's `maxPushConstantsSize`.
+    /// * `statics`: the immediate samplers' set layout, after the heaps'
+    ///   (`vk_heap::STATIC_SAMPLER_SET`); only with `heap`.
     /// * `heap`: the descriptor heaps' layouts, put after the plan's set 0
     ///   (`vk_heap::RESOURCE_SET`, `vk_heap::SAMPLER_SET`); the plan then has
     ///   at most that one set.
+    #[allow(clippy::too_many_arguments)] // each a part of the layout
     pub fn create_layout_from_plan(
         &self,
         plan: &Plan,
@@ -116,6 +119,7 @@ impl Gpu {
         max_unbounded: u32,
         max_push_constants: u32,
         heap: Option<&HeapLayouts>,
+        statics: Option<vk::DescriptorSetLayout>,
     ) -> Result<PlanLayout, LayoutError> {
         if heap.is_some() && plan.sets.len() > crate::vk_heap::RESOURCE_SET as usize {
             return Err(LayoutError::SetsBelowHeap(plan.sets.len()));
@@ -198,6 +202,10 @@ impl Gpu {
                 sets.push(heap.empty);
             }
             sets.extend([heap.resources, heap.samplers]);
+            // The immediate samplers' set follows the heaps'.
+            if let Some(statics) = statics {
+                sets.push(statics);
+            }
         }
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&sets)

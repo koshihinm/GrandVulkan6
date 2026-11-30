@@ -100,6 +100,9 @@ pub struct BindingMap {
     /// Words of root constants the push-constant block holds (what
     /// [`Target::Push`] entries are offsets into).
     pub root_constant_words: u32,
+    /// The immediate samplers `s0..s<count>` (space 0) as bindings 0 to
+    /// count-1 of this set: `(set, count)`.
+    pub static_samplers: Option<(u32, u32)>,
 }
 
 /// The descriptor sets the heaps are: the view heap as one array per
@@ -388,6 +391,13 @@ unsafe extern "C" fn sampler_remap(
     let (map, d3d) = unsafe { (map_of(user), &*d3d) };
     if let Some(b) = heap_binding(map, Class::Sampler, d3d) {
         unsafe { *out = b };
+        return 1;
+    }
+    if let Some((set, count)) = map.static_samplers
+        && d3d.register_space == 0
+        && d3d.register_index < count
+    {
+        unsafe { *out = vulkan_binding(set, d3d.register_index, DESC_IDENTITY) };
         return 1;
     }
     match map.find(Class::Sampler, d3d.register_space, d3d.register_index) {
@@ -931,6 +941,7 @@ mod tests {
             ],
             heap: None,
             root_constant_words: 0,
+            static_samplers: None,
         }
     }
 

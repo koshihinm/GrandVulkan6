@@ -14,6 +14,7 @@
 //! resources) comes with title memory on the card.
 
 use ash::{Device, vk};
+use victory_shader::emit::StaticSampler;
 use victory_shader::emit::spirv::{Heap, HeapSlot};
 
 use crate::vk_gpu::Gpu;
@@ -24,6 +25,81 @@ pub const RESOURCE_SET: u32 = 1;
 pub const SAMPLER_SET: u32 = 2;
 /// Where the converter puts heap accesses.
 pub const HEAP: Heap = Heap { resources: RESOURCE_SET, samplers: SAMPLER_SET };
+/// The set of a shader's immediate samplers (`s<n>` is binding n).
+pub const STATIC_SAMPLER_SET: u32 = 3;
+
+/// A shader's immediate samplers as Vulkan samplers, and the set layout
+/// that holds them as immutable samplers.
+pub struct StaticSamplers {
+    device: Device,
+    samplers: Vec<vk::Sampler>,
+    pub layout: vk::DescriptorSetLayout,
+}
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        // SAFETY: made on this device; pipelines made with them are gone.
+        unsafe {
+            self.device.destroy_descriptor_set_layout(self.layout, None);
+            for &s in &self.samplers {
+                self.device.destroy_sampler(s, None);
+            }
+        }
+    }
+}
+
+/// A `D3D12_FILTER`'s minification, magnification and mip filters, whether
+/// it is anisotropic, and its reduction (0 standard, 1 comparison, 2 min,
+/// 3 max).
+fn filter(f: u32) -> (vk::Filter, vk::Filter, vk::SamplerMipmapMode, bool, u32) {
+    let pick = |bits: u32| if bits & 1 != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    let mip = if f & 1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST };
+    (pick(f >> 4), pick(f >> 2), mip, f & 0x40 != 0, (f >> 7) & 3)
+}
+
+/// A `D3D12_TEXTURE_ADDRESS_MODE`.
+fn address(mode: u32) -> vk::SamplerAddressMode {
+    match mode {
+        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        // Mirror once needs a device feature; mirrored repeat is close.
+        5 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        _ => vk::SamplerAddressMode::REPEAT,
+    }
+}
+
+/// The Vulkan sampler description of a D3D12 static sampler.
+pub fn sampler_info(s: &StaticSampler) -> vk::SamplerCreateInfo<'static> {
+    let (min, mag, mip, anisotropic, reduction) = filter(s.filter);
+    let border = match s.border {
+        1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+    };
+    let mut info = vk::SamplerCreateInfo::default()
+        .min_filter(min)
+        .mag_filter(mag)
+        .mipmap_mode(mip)
+        .address_mode_u(address(s.address[0]))
+        .address_mode_v(address(s.address[1]))
+        .address_mode_w(address(s.address[2]))
+        .mip_lod_bias(s.mip_lod_bias)
+        .min_lod(s.min_lod)
+        .max_lod(s.max_lod.max(s.min_lod))
+        .border_color(border);
+    if anisotropic && s.max_anisotropy > 1 {
+        info = info.anisotropy_enable(true).max_anisotropy(s.max_anisotropy.min(16) as f32);
+    }
+    if reduction == 1 {
+        let compare = match s.comparison {
+            1..=8 => vk::CompareOp::from_raw(s.comparison as i32 - 1),
+            _ => vk::CompareOp::NEVER,
+        };
+        info = info.compare_enable(true).compare_op(compare);
+    }
+    info
+}
 
 /// The most views a D3D12 view heap holds (tier 3 binding).
 const MOST_VIEWS: u32 = 1 << 20;
@@ -88,6 +164,32 @@ fn view_count(limits: &vk::PhysicalDeviceDescriptorIndexingProperties<'_>) -> u3
 }
 
 impl Gpu {
+    /// `samplers` as Vulkan samplers in an immutable-sampler set layout.
+    pub fn create_static_samplers(&self, samplers: &[StaticSampler]) -> Result<StaticSamplers, vk::Result> {
+        let mut made = StaticSamplers { device: self.device.clone(), samplers: Vec::new(), layout: vk::DescriptorSetLayout::null() };
+        for s in samplers {
+            // SAFETY: a plain description.
+            made.samplers.push(unsafe { self.device.create_sampler(&sampler_info(s), None)? });
+        }
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = made
+            .samplers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+                    .immutable_samplers(std::slice::from_ref(s))
+            })
+            .collect();
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `info` and the samplers it names live through the call.
+        made.layout = unsafe { self.device.create_descriptor_set_layout(&info, None)? };
+        Ok(made)
+    }
+
     /// The heaps' set layouts; `None` without the descriptor indexing
     /// features.
     pub fn create_heap_layouts(&self) -> Result<Option<HeapLayouts>, vk::Result> {
@@ -185,5 +287,37 @@ mod tests {
         if let Some(l) = layouts {
             assert!(l.views > 0 && l.sampler_count > 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn d3d12_samplers_become_vulkan_ones() {
+        // Trilinear, wrap, a comparison (LESS_EQUAL) and anisotropy left off.
+        let s = StaticSampler {
+            filter: 0x95,
+            address: [1, 3, 4],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison: 4,
+            border: 2,
+            min_lod: 0.0,
+            max_lod: 13.0,
+        };
+        let info = sampler_info(&s);
+        assert_eq!((info.min_filter, info.mag_filter), (vk::Filter::LINEAR, vk::Filter::LINEAR));
+        assert_eq!(info.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(info.address_mode_v, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert_eq!(info.address_mode_w, vk::SamplerAddressMode::CLAMP_TO_BORDER);
+        assert_eq!((info.compare_enable, info.compare_op), (vk::TRUE, vk::CompareOp::LESS_OR_EQUAL));
+        assert_eq!(info.border_color, vk::BorderColor::FLOAT_OPAQUE_WHITE);
+        assert_eq!(info.anisotropy_enable, vk::FALSE);
+
+        let Some(gpu) = Gpu::headless() else { return };
+        let made = gpu.create_static_samplers(&[s, s]).unwrap();
+        assert_ne!(made.layout, vk::DescriptorSetLayout::null());
     }
 }

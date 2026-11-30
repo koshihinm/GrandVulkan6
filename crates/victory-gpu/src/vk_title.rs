@@ -161,7 +161,10 @@ fn convert(api: &Api, host: &HostShader, heap: bool) -> Result<Vec<u32>, String>
     };
     let (params, bindings) = vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
     let plan = vk_root::plan(&params).map_err(|e| e.to_string())?;
-    let map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.then_some(crate::vk_heap::HEAP));
+    let mut map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.then_some(crate::vk_heap::HEAP));
+    if heap && !host.static_samplers.is_empty() {
+        map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
+    }
     spirv::convert(api, &host.dxil, None, Some(&map)).map_err(|e| e.to_string())
 }
 

@@ -32,7 +32,7 @@ use victory_shader::emit::spirv::{self, SpirvError};
 use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, USER_DATA_SPACE};
 
 use crate::vk_gpu::Gpu;
-use crate::vk_heap::HeapLayouts;
+use crate::vk_heap::{HeapLayouts, StaticSamplers};
 use crate::vk_layout::{DEFAULT_MAX_UNBOUNDED, LayoutError, PlanLayout};
 use crate::vk_root::{self, HostRootInput, Mapped, Place, Plan, PlanError, RangeKind, Visibility};
 
@@ -61,6 +61,7 @@ pub fn binding_map(plan: &Plan, mapped: &[Mapped], heap: Option<spirv::Heap>) ->
             .collect(),
         heap,
         root_constant_words: plan.push.map_or(0, |r| r.size / 4),
+        static_samplers: None,
     }
 }
 
@@ -117,6 +118,8 @@ pub struct VkCompute {
     /// The binding plan the pipeline was made from: which set and binding
     /// each root descriptor is, and the push-constant range.
     pub plan: Plan,
+    /// The shader's immediate samplers (set `vk_heap::STATIC_SAMPLER_SET`).
+    pub statics: Option<StaticSamplers>,
 }
 
 impl Drop for VkCompute {
@@ -153,7 +156,14 @@ impl Gpu {
         let (params, bindings) =
             vk_root::host_root(&input, USER_DATA_SPACE, ROOT_CBV_SPACE, Visibility::All);
         let plan = vk_root::plan(&params)?;
-        let map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.map(|_| crate::vk_heap::HEAP));
+        let mut map = binding_map(&plan, &vk_root::map_bindings(&plan, &bindings), heap.map(|_| crate::vk_heap::HEAP));
+        let statics = match (heap, host.static_samplers.is_empty()) {
+            (Some(_), false) => {
+                map.static_samplers = Some((crate::vk_heap::STATIC_SAMPLER_SET, host.static_samplers.len() as u32));
+                Some(self.create_static_samplers(&host.static_samplers)?)
+            }
+            _ => None,
+        };
 
         let words = spirv::convert(api, &host.dxil, None, Some(&map))?;
         let module = self.create_shader_module(&words)?;
@@ -170,6 +180,7 @@ impl Gpu {
             DEFAULT_MAX_UNBOUNDED,
             max_push_constants,
             heap,
+            statics.as_ref().map(|s| s.layout),
         )?;
 
         let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -204,6 +215,7 @@ impl Gpu {
             layout,
             pipeline,
             plan,
+            statics,
         })
     }
 

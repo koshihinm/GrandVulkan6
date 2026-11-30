@@ -204,6 +204,7 @@ fn compute_dispatch_through_the_layout_code() {
             DEFAULT_MAX_UNBOUNDED,
             limits.max_push_constants_size,
             None,
+            None,
         )
         .unwrap();
     assert_eq!(layout.set_layouts.len(), 1);
