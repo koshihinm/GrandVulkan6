@@ -310,14 +310,20 @@ extern "system" fn present(
         .and_then(|p| crate::vk_exec::presented(unsafe { *p.resources }));
     if frame.is_power_of_two() {
         // What drew it: clears, draws as a target, copies and uploads.
-        let writes = first
+        let resource = first
             .filter(|p| p.count > 0 && !p.resources.is_null())
             // SAFETY: as above.
-            .and_then(|p| crate::vk_exec::writes_to(unsafe { *p.resources }));
+            .map(|p| unsafe { *p.resources });
+        let writes = resource.and_then(crate::vk_exec::writes_to);
+        // What it holds: pixels that are not all zero, the centre pixel.
+        let held = resource.and_then(crate::vk_exec::probe);
         tracing::info!(
             frame,
             shown = ?shown.map(|(_, size, format)| (size, format)),
-            writes = ?writes.map(|[clears, draws, copies]| format!("clears {clears}, draws {draws}, copies {copies}")),
+            writes = ?writes.as_ref().map(|([clears, draws, copies], _)| format!("clears {clears}, draws {draws}, copies {copies}")),
+            nonzero_pixels = ?held.map(|h| h.0),
+            centre = ?held.map(|h| h.1),
+            last_draw = ?writes.map(|w| w.1),
             "the presented picture"
         );
     }

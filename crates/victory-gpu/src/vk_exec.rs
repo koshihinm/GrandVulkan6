@@ -50,6 +50,8 @@ pub(crate) struct Image {
     looked: u64,
     /// What wrote it: clears, draws (as a target), copies and uploads.
     writes: [u64; 3],
+    /// The last draw that rendered to it, for the log.
+    last_draw: String,
 }
 
 impl Image {
@@ -778,6 +780,18 @@ impl Exec {
         self.memory = Some(memory);
         self.bindings = Some(bindings);
         self.stats.drawn += 1;
+        let said = format!(
+            "{} {call:?} viewports {:?} scissors {:?} vertex buffers {} area {width}x{height}",
+            g.hash,
+            st.viewports,
+            st.scissors,
+            vertex.len()
+        );
+        for &h in &st.rtvs {
+            if let Some(i) = crate::descriptor::target_view(h).and_then(|t| self.images.get_mut(&(t.resource as usize))) {
+                i.last_draw.clone_from(&said);
+            }
+        }
         if !self.ran.contains(&g.hash) && self.ran.len() < 32 {
             self.ran.push(g.hash.clone());
         }
@@ -914,6 +928,7 @@ impl Exec {
                             content: None,
                             looked: 0,
                             writes: [0; 3],
+                            last_draw: String::new(),
                         },
                     );
                     self.upload(key);
@@ -1440,9 +1455,39 @@ pub(crate) fn presented(resource: This) -> Option<(vk::Image, vk::Extent2D, vk::
 }
 
 /// What has written the image of `resource` so far: clears, draws (as a
-/// target), copies and uploads; `None` without an image.
-pub(crate) fn writes_to(resource: This) -> Option<[u64; 3]> {
-    exec()?.lock().unwrap_or_else(|e| e.into_inner()).images.get(&(resource as usize)).map(|i| i.writes)
+/// target), copies and uploads, and the last draw; `None` without an image.
+pub(crate) fn writes_to(resource: This) -> Option<([u64; 3], String)> {
+    exec()?.lock().unwrap_or_else(|e| e.into_inner()).images.get(&(resource as usize)).map(|i| (i.writes, i.last_draw.clone()))
+}
+
+/// What the image of `resource` holds now, read back: how many of its
+/// pixels (first mip, first slice) are not all zero, and the centre
+/// pixel's bytes; `None` without a colour image of four bytes a texel.
+pub(crate) fn probe(resource: This) -> Option<(u64, [u8; 4])> {
+    let exec = exec()?.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = exec.gpu;
+    let image = exec.images.get(&(resource as usize)).filter(|i| i.ready && i.aspect == vk::ImageAspectFlags::COLOR && i.desc.samples <= 1)?;
+    if texel_bytes(image.format) != 4 {
+        return None;
+    }
+    let (handle, width, height) = (image.handle(), image.extent.width, image.extent.height);
+    let bytes = u64::from(width) * u64::from(height) * 4;
+    let out = exec.allocator.create_buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, Location::Readback).ok()?;
+    let mut c = gpu.create_command_context().ok()?;
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+        .image_extent(vk::Extent3D { width, height, depth: 1 });
+    // SAFETY: recording; the image is in GENERAL, the buffer holds it.
+    unsafe {
+        gpu.device.cmd_copy_image_to_buffer(c.buffer, handle, vk::ImageLayout::GENERAL, out.buffer, &[region]);
+        c.end().ok()?;
+    }
+    gpu.submit_command_buffers(&[c.buffer]).ok()?;
+    let mut pixels = vec![0u8; bytes as usize];
+    out.read(0, &mut pixels).ok()?;
+    let nonzero = pixels.chunks_exact(4).filter(|p| p != &[0, 0, 0, 0]).count() as u64;
+    let centre = ((height / 2) as usize * width as usize + (width / 2) as usize) * 4;
+    Some((nonzero, pixels[centre..centre + 4].try_into().ok()?))
 }
 
 fn presented_from(exec: &Exec, resource: This) -> Option<(vk::Image, vk::Extent2D, vk::Format)> {
