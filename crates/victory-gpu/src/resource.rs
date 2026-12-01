@@ -1009,9 +1009,6 @@ fn hand_out_resource(
         backing,
     });
     let texture = (desc.dimension != BUFFER).then(|| resource.data() as u64);
-    // An object made at the address of one just released is not that one.
-    let made_at = &*resource as *const Resource as usize;
-    released().retain(|&r| r != made_at);
     // The host copy waits for the texture's first use ([`Hosted`]).
     let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
     if let Some(address) = texture
@@ -1023,19 +1020,6 @@ fn hand_out_resource(
         textures_at().insert(address, made as usize);
     }
     hr
-}
-
-/// Resource objects the title released since [`take_released`] was last
-/// called: the host frees their images.
-static RELEASED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-fn released() -> std::sync::MutexGuard<'static, Vec<usize>> {
-    RELEASED.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The resource objects released since the last call.
-pub(crate) fn take_released() -> Vec<usize> {
-    std::mem::take(&mut *released())
 }
 
 /// The textures the title made resource objects for, by their memory's
@@ -1276,8 +1260,6 @@ extern "system" fn resource_release(this: This) -> u32 {
         if at.get(&address) == Some(&(this as usize)) {
             at.remove(&address);
         }
-        drop(at);
-        released().push(this as usize);
     }
     object::release_boxed::<Resource>(this)
 }
