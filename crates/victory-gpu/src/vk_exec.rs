@@ -419,9 +419,15 @@ impl Exec {
             }
             return;
         }
-        // Changed after its first upload: hot from now on.
+        // Changed after its first upload: hot from now on. A first upload
+        // is hot for a few looks: memory the title fills just after the
+        // first draw names it (a video frame written while its texture is
+        // already bound) was read as zeros and waited a whole RELOOK
+        // (green video frames).
         if image.content.is_some() {
             image.hot = Some(0);
+        } else {
+            image.hot = Some(COOL.saturating_sub(FRESH_LOOKS));
         }
         // Linear rows of every subresource, one after another.
         let three_d = plane.desc.dimension == victory_formats::texture::Dimension::Tex3d;
@@ -3231,6 +3237,9 @@ fn root_set(
 const RELOOK: u64 = 32;
 /// Looks a hot image stays the same before it is looked at only when due.
 const COOL: u32 = 64;
+/// Looks every submission a texture gets after its first upload before it
+/// cools ([`COOL`]).
+const FRESH_LOOKS: u32 = 8;
 
 /// Bytes of texture memory looked at again per submission, at most (one
 /// texture larger than that alone).
