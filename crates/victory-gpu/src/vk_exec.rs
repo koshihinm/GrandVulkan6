@@ -1887,34 +1887,62 @@ impl Exec {
     /// memory given to another texture). One named again later is made and
     /// uploaded again. Call only once the last submission is done.
     fn evict(&mut self) {
-        let Some(bindings) = self.bindings.as_ref() else {
-            return;
-        };
-        let gone: Vec<usize> = self
-            .images
-            .keys()
-            .copied()
-            .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k))
-            .collect();
-        for key in gone {
-            let Some(old) = self.images.remove(&key) else {
-                continue;
-            };
-            let raw = ash::vk::Handle::as_raw(old.handle()) as usize;
-            let mask = !(3usize << 62);
-            let dead: Vec<_> = self
-                .views
-                .keys()
-                .filter(|k| k.0 & mask == raw & mask)
-                .copied()
-                .collect();
-            for k in dead {
-                if let Some(v) = self.views.remove(&k) {
-                    self.dead_views.push(v);
+        // The images of resources the title released (`VICTORY_VK_FREE_RELEASED=0`:
+        // kept for the run, as before).
+        static KEEP: OnceLock<bool> = OnceLock::new();
+        let keep = *KEEP.get_or_init(|| {
+            std::env::var_os("VICTORY_VK_FREE_RELEASED").is_some_and(|v| v == "0")
+        });
+        let released = crate::resource::take_released();
+        let mut gone: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        if !keep {
+            for key in released {
+                self.refused.remove(&key);
+                if self.images.contains_key(&key) {
+                    gone.insert(key);
                 }
             }
-            self.graveyard.push(old);
-            self.evicted += 1;
+        }
+        // Only images that hold nothing but their memory's texels: one the
+        // GPU writes (a target, unordered access: video decoded by compute)
+        // holds what is nowhere else, and is kept.
+        let gpu_written = vk_resource::FLAG_RENDER_TARGET
+            | vk_resource::FLAG_DEPTH_STENCIL
+            | vk_resource::FLAG_UNORDERED;
+        if let Some(bindings) = self.bindings.as_ref() {
+            gone.extend(
+                self.images
+                    .iter()
+                    .filter(|(_, i)| {
+                        i.desc.flags & gpu_written == 0 && i.writes[0] == 0 && i.writes[1] == 0
+                    })
+                    .map(|(&k, _)| k)
+                    .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k)),
+            );
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mask = !(3usize << 62);
+        let mut handles = std::collections::HashSet::new();
+        for key in gone {
+            if let Some(old) = self.images.remove(&key) {
+                handles.insert(ash::vk::Handle::as_raw(old.handle()) as usize & mask);
+                self.graveyard.push(old);
+                self.evicted += 1;
+            }
+        }
+        // Their views, in one pass.
+        let dead: Vec<_> = self
+            .views
+            .keys()
+            .filter(|k| handles.contains(&(k.0 & mask)))
+            .copied()
+            .collect();
+        for k in dead {
+            if let Some(v) = self.views.remove(&k) {
+                self.dead_views.push(v);
+            }
         }
     }
 
@@ -2793,8 +2821,30 @@ pub(crate) fn work_report() -> Vec<String> {
     };
     let mut exec = exec.lock().unwrap_or_else(|e| e.into_inner());
     let t = std::mem::take(&mut exec.tally);
+    // The card's memory the images hold, by kind (MiB, images).
+    let mut kinds: std::collections::BTreeMap<&'static str, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for (&k, i) in &exec.images {
+        let kind = if i.desc.flags & (vk_resource::FLAG_RENDER_TARGET | vk_resource::FLAG_DEPTH_STENCIL) != 0 {
+            "targets"
+        } else if i.desc.flags & vk_resource::FLAG_UNORDERED != 0 {
+            "unordered access"
+        } else if crate::resource::is_placed_texture(k) {
+            "placed textures"
+        } else {
+            "textures"
+        };
+        let e = kinds.entry(kind).or_default();
+        e.0 += i.image.allocation.size;
+        e.1 += 1;
+    }
+    let memory: Vec<String> = kinds
+        .iter()
+        .map(|(k, (bytes, n))| format!("{k} {} MiB in {n}", bytes >> 20))
+        .collect();
     let mut lines = vec![
         format!("run: {:?}", t.run),
+        format!("image memory: {}", memory.join(", ")),
         format!("skipped: {:?}", t.skipped),
         format!(
             "images: {} (textures in placed memory: {} seen, {} freed unused since the start), refused {}, waiting for memory {}",
