@@ -10,6 +10,9 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
+/tools/launcher/bin/
+/tools/launcher/obj/
+/dist/
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
@@ -76,8 +79,3 @@
 *.swp
 Thumbs.db
 .DS_Store
-
-# The working notes of this fork (measurements, what was tried): kept locally,
-# never in a release.
-/internal/
-vulkan-quarantine.txt

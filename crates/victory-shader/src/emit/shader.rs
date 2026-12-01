@@ -12,17 +12,6 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
-/// The bytes of payload every translated mesh shader declares and never
-/// reads. The host may put an amplification shader of its own in front of
-/// it (the launch of an indirect mesh record, `victory-gpu`'s `launch`),
-/// whose payload must have the size the mesh shader declares: a mesh
-/// shader that declares none is refused with one (an RTX 5080's driver
-/// returns `E_INVALIDARG`), and one that declares a payload is still taken
-/// without an amplification shader. (From Kelvaroq's patch 0041.)
-pub const MESH_PAYLOAD_BYTES: u32 = 4;
-/// The register space the host's amplification shader binds in (`b0`,
-/// `t0`, `u0`): no translated shader binds there.
-pub const LAUNCH_SPACE: u32 = 9;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -35,14 +24,6 @@ pub const LAUNCH_SPACE: u32 = 9;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
-/// The same table of strides and format kinds as [`SLOT_STRIDES`], bound for
-/// shaders that only inspect views from descriptor tables (`RootType::Table`).
-/// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
-/// running the full bindless heap buffer sweep.
-pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`]: the low and
-/// high dwords of each view heap slot's title address.
-pub const SLOT_VIEW_ADDRESSES: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -51,8 +32,17 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
+/// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
+/// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
+/// dwords per view heap slot, the title address of the buffer view (or
+/// ray-tracing structure) there, low 32 bits first; 0 for anything else.
+/// Read by a program that takes the address out of a descriptor it picks
+/// at a computed index and walks the memory behind it.
+pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Bytes of the whole [`SLOT_STRIDES`] buffer.
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -116,8 +106,6 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    /// ForceEarlyDepthStencil ([`super::lower::early_depth`]).
-    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -209,16 +197,6 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `VICTORY_NAN_GUARD=1` (off by default): pixel shaders' float colour
-/// exports carry 0 for a NaN and ±65504 for ±Inf, so a bad pixel cannot
-/// spread through temporal history and blur into speckles or bright squares
-/// (coastingVI's port of Neptune 25fbf69). Part of the translation: the
-/// shader cache keys on the switch.
-pub fn nan_guard() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_NAN_GUARD").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -838,16 +816,11 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
-        // DXIL requires every signature element packed into the same row to
-        // share one interpolation mode. Integer / SV_IsFrontFace elements must
-        // stay constant (1); otherwise a read element's mode wins over unread
-        // siblings in the same row.
         if self.pixel {
-            reconcile_row_interp(&mut self.inputs);
-        } else if graphics {
-            reconcile_row_interp(&mut self.outputs);
+            container::same_mode_per_row(&mut self.inputs, true);
+        } else {
+            container::same_mode_per_row(&mut self.outputs, false);
         }
-
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -888,7 +861,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        MESH_PAYLOAD_BYTES,
+                        0,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -935,9 +908,6 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        // One back edge per loop header, as DXC writes them: vkd3d-proton's
-        // converter (dxil-spirv) recurses without end on headers with several.
-        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1064,75 +1034,5 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
-    }
-}
-
-/// Ensures elements sharing a signature row declare one DXIL interpolation
-/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
-/// (`1`); otherwise, a used element's mode overrides unread siblings.
-fn reconcile_row_interp(elems: &mut [SigElement]) {
-    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
-        std::collections::HashMap::new();
-    for e in elems.iter() {
-        let Some(row) = e.row else { continue };
-        if e.interp == 0 {
-            continue;
-        }
-        let entry = row_mode.entry(row).or_insert((false, None));
-        if e.kind == 13 || e.comp != 9 {
-            entry.0 = true;
-        } else if e.usage != 0 && entry.1.is_none() {
-            entry.1 = Some(e.interp);
-        }
-    }
-    for e in elems.iter_mut() {
-        let Some(row) = e.row else { continue };
-        if e.interp == 0 {
-            continue;
-        }
-        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
-            if force_const {
-                e.interp = 1;
-            } else if e.usage == 0
-                && let Some(m) = used_mode
-            {
-                e.interp = m;
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
-        SigElement {
-            name: name.into(),
-            index: 0,
-            kind,
-            comp,
-            interp,
-            row: Some(row),
-            col,
-            cols: 1,
-            usage,
-            half: false,
-        }
-    }
-
-    #[test]
-    fn reconcile_row_interp_matches_constant_and_used_siblings() {
-        let mut elems = vec![
-            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
-            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
-            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
-            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
-        ];
-        reconcile_row_interp(&mut elems);
-        assert_eq!(elems[0].interp, 1);
-        assert_eq!(elems[1].interp, 1);
-        assert_eq!(elems[2].interp, 3);
-        assert_eq!(elems[3].interp, 3);
     }
 }

@@ -238,6 +238,64 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    // SAFETY: a live window just created.
+    let top = unsafe { wm::GetParent(hwnd) }.is_null();
+    if top && start_borderless() {
+        set_borderless(hwnd, true);
+    }
+}
+
+/// `VICTORY_WINDOW_MODE=borderless` (or `fullscreen`): the title window covers
+/// its monitor without a frame from the start. Unset or `windowed`: a normal
+/// window. Alt+Enter and F11 switch between the two at any time (exclusive
+/// fullscreen is never used: DXGI's own Alt+Enter froze the title).
+fn start_borderless() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_MODE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "borderless" | "fullscreen"))
+    })
+}
+
+/// The window's style and place before it went borderless.
+static WINDOWED: Mutex<Option<(isize, RECT)>> = Mutex::new(None);
+
+/// Makes `hwnd` cover its monitor without a frame, or gives it back the
+/// style and place it had.
+fn set_borderless(hwnd: HWND, on: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain window calls on a live window of this thread's title.
+    unsafe {
+        if on {
+            if was.is_some() {
+                return;
+            }
+            let mut rect = RECT::default();
+            wm::GetWindowRect(hwnd, &mut rect);
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+                return;
+            }
+            *was = Some((style, rect));
+            let m = info.rcMonitor;
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (wm::WS_POPUP | wm::WS_VISIBLE) as isize);
+            wm::SetWindowPos(hwnd, wm::HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top, wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW);
+            tracing::info!(width = m.right - m.left, height = m.bottom - m.top, "window: borderless fullscreen");
+        } else if let Some((style, r)) = was.take() {
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW | wm::SWP_NOZORDER);
+            tracing::info!("window: windowed");
+        }
+    }
+}
+
+/// Alt+Enter or F11: borderless fullscreen on or off.
+fn toggle_borderless(hwnd: HWND) {
+    let on = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    set_borderless(hwnd, on);
 }
 
 extern "system" fn window_proc(
@@ -260,6 +318,51 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // Alt+Enter (a system key: Alt held, bit 29) and F11, first press only.
+    const VK_RETURN: usize = 0x0D;
+    const VK_F11: usize = 0x7A;
+    let first = lparam & (1 << 30) == 0;
+    if first
+        && ((message == wm::WM_SYSKEYDOWN && wparam == VK_RETURN && lparam & (1 << 29) != 0)
+            || (message == wm::WM_KEYDOWN && wparam == VK_F11))
+    {
+        toggle_borderless(hwnd);
+        return 0;
+    }
+    // Mouse wheel: the weapon wheel (keyboard and mouse).
+    if message == 0x020A {
+        super::gameinput::wheel_turned();
+    }
+    // Auto-hide the Windows cursor inside the game window's client area while
+    // PC mouse-look lock (`~` / `F2`) is active, and restore it immediately
+    // when unlocked (`~` / `F2` / `Esc` / `P`).
+    if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
+        static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+        if super::gameinput::cursor_locked() {
+            CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+            // SAFETY: hides the cursor only inside our client area on the UI thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: let the title's procedure restore its cursor first; if it
+            // leaves none set, fall back to the standard arrow.
+            let res = unsafe {
+                let title = wm::GetPropW(hwnd, TITLE_PROC);
+                let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+                wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+            };
+            // SAFETY: runs on this window's UI thread; restores the standard
+            // arrow cursor if the title's window procedure left none set.
+            unsafe {
+                if wm::GetCursor().is_null() {
+                    let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+                    wm::SetCursor(arrow);
+                }
+            }
+            return res;
+        }
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -312,7 +415,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 
 /// Runs the constrained-change routines (constrained), then the suspend
 /// routines (quiesced), as the console does when it suspends a title.
-/// Grand Theft Auto VI's suspend routine waits for a state that only its
+/// The Starry Studio title's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {
@@ -377,6 +480,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Compiled host pipelines kept for the next run.
+    #[cfg(windows)]
+    victory_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

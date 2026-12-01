@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+#[path = "fsr_4k.rs"]
+mod fsr_4k;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -36,6 +40,102 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+mod skip_intro {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use victory_loader::{ImportResolver, Provenance, Resolution};
+    use victory_pe::ImportSymbol;
+
+    const BINK_DLL: &str = "Bink2Scarlett.dll";
+    // Standard Bink 2 header layout (verified against Bink2Scarlett.dll):
+    // +0x00 Width (u32), +0x04 Height (u32), +0x08 Frames (u32), +0x0C FrameNum (u32).
+    const OFF_FRAMES: usize = 0x08;
+    const OFF_FRAME_NUM: usize = 0x0C;
+
+    static REAL_WAIT: AtomicUsize = AtomicUsize::new(0);
+    static REAL_NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn enabled() -> bool {
+        std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1")
+    }
+
+    unsafe extern "system" fn bink_wait_hook(bink: *mut u8) -> i32 {
+        if !victory_hle::world_entered() {
+            return 0;
+        }
+        let f = REAL_WAIT.load(Ordering::Acquire);
+        if f == 0 {
+            return 0;
+        }
+        // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkWait`.
+        let real: unsafe extern "system" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(f) };
+        unsafe { real(bink) }
+    }
+
+    unsafe extern "system" fn bink_next_frame_hook(bink: *mut u8) {
+        let f = REAL_NEXT_FRAME.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: resolved export pointer for `Bink2Scarlett.dll!BinkNextFrame`.
+            let real: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(f) };
+            unsafe { real(bink) };
+        }
+        if victory_hle::world_entered() || bink.is_null() {
+            return;
+        }
+        // SAFETY: live Bink handle whose `Frames` (+0x08) and `FrameNum` (+0x0C) are u32 fields.
+        unsafe {
+            let frames = bink.add(OFF_FRAMES).cast::<u32>().read();
+            let frame_num_ptr = bink.add(OFF_FRAME_NUM).cast::<u32>();
+            let frame_num = frame_num_ptr.read();
+            if (2..=100_000).contains(&frames) && frame_num < frames {
+                frame_num_ptr.write(frames);
+                tracing::info!(
+                    frames,
+                    from = frame_num,
+                    "skip-intro: fast-forwarded startup Bink video (VICTORY_SKIP_INTRO=1)"
+                );
+            }
+        }
+    }
+
+    pub(super) struct SkipIntroResolver<'a> {
+        pub(super) inner: &'a dyn ImportResolver,
+        pub(super) active: bool,
+    }
+
+    impl ImportResolver for SkipIntroResolver<'_> {
+        fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+            let resolved = self.inner.resolve(dll, symbol);
+            if !self.active || !dll.eq_ignore_ascii_case(BINK_DLL) {
+                return resolved;
+            }
+            let Resolution::Found { address, .. } = resolved else {
+                return resolved;
+            };
+            let ImportSymbol::Name { name, .. } = symbol else {
+                return resolved;
+            };
+            match name.as_str() {
+                "BinkWait" => {
+                    REAL_WAIT.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_wait_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                "BinkNextFrame" => {
+                    REAL_NEXT_FRAME.store(address, Ordering::Release);
+                    Resolution::Found {
+                        address: bink_next_frame_hook as *const () as usize,
+                        provenance: Provenance::Hle,
+                    }
+                }
+                _ => resolved,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -51,10 +151,20 @@ pub fn run(
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
+    if execute {
+        // Before anything else maps memory: room below 4 GiB for the title's 32-bit heap.
+        victory_hle::modules::xmem::hold_low_address_space();
+    }
     victory_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        // Before the host's own memory (the image read below, the GPU
+        // device, the caches) takes the space the title's 32-bit memory needs.
+        victory_hle::modules::xmem::low_guards::install();
+    }
     let cfg = victory_core::Config::load()?;
+    let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -62,7 +172,36 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    let image = victory_loader::load(&prepared, &images)?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let image = if let Some(preset) = fsr {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset, !ultrawide_mod())?;
+        let dir = cfg.fidelityfx_dir.as_deref().context(
+            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+        )?;
+        // Select the provider before the first lookup builds the import registry.
+        victory_hle::modules::fidelityfx::use_host_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run or queried DXGI yet.
+        // (With the ultrawide mod the output is the mod's size, which the launcher reports.)
+        if !ultrawide_mod() {
+            unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        }
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        victory_loader::load(&prepared, &cache)?
+    } else {
+        if std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1") {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        }
+        victory_loader::load(&prepared, &images)?
+    };
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -72,6 +211,12 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    load_ultrawide_mod();
+    #[cfg(windows)]
+    if fsr.is_some() && ultrawide_mod() {
+        // SAFETY: the image is mapped and none of its code has run.
+        unsafe { select_fsr_after_mod(image.base()) };
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -83,23 +228,7 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    // The package is the executable's folder, unless `VICTORY_TITLE_DIR`
-    // names another: the executable may then live (renamed or not) outside
-    // the dump, and the dump's files are only read, never added to.
-    let title_dir_override = std::env::var_os("VICTORY_TITLE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    if let Some(dir) = &title_dir_override {
-        anyhow::ensure!(
-            dir.join("MicrosoftGame.config").is_file(),
-            "VICTORY_TITLE_DIR={} has no MicrosoftGame.config: point it at the package folder",
-            dir.display()
-        );
-    }
-    let title_dir = title_dir_override
-        .as_deref()
-        .unwrap_or_else(|| exe.parent().unwrap_or(Path::new(".")));
-    println!("package        {}", title_dir.display());
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -144,7 +273,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // call into one (the Starry Studio's great auto-borrower 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -160,6 +289,14 @@ pub fn run(
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
+    };
+    let skip_intro = skip_intro::enabled();
+    if skip_intro {
+        tracing::info!("skip-intro: enabled for startup Bink videos (VICTORY_SKIP_INTRO=1)");
+    }
+    let exe_resolver = skip_intro::SkipIntroResolver {
+        inner: &with_dlls,
+        active: skip_intro,
     };
     let show = |name: &str, report: BindReport| {
         println!(
@@ -177,19 +314,79 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&exe_resolver, policy)?);
+    // `VICTORY_REHYDRATE_PREP`: the builder's unpack calls make their geometry ready first.
+    let wrapped = image.wrap_imports(
+        victory_hle::rehydrate_prep::DLL,
+        &victory_hle::rehydrate_prep::wrap,
+    )?;
+    if wrapped > 0 {
+        println!(
+            "wrapped        {wrapped} imports of {}",
+            victory_hle::rehydrate_prep::DLL
+        );
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-        // SAFETY: as above.
-        unsafe { victory_loader::title_patches::apply_asked(image.base(), size) };
+    }
+    // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
+    // descriptor records tell the layer their slots.
+    #[cfg(windows)]
+    if execute && victory_hle::port_descriptors::on() {
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // marks are a static.
+        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+    }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_always(image.base(), size) };
+    }
+    #[cfg(windows)]
+    if execute && fsr.is_none() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     victory_loader::report_crashes();
+    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
@@ -210,6 +407,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(())
 }
@@ -219,9 +417,10 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
-    victory_loader::profile_on_schedule(|| 0);
+    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -270,9 +469,49 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_hle::frames_begun(),
+                timers.join(" | ")
+            );
+        }
+    });
+}
+
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// loop has not ticked for a while (the Starry Studio's flagship sandbox: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -548,4 +787,68 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// Whether `VICTORY_ULTRAWIDE_DLL` names the ultrawide mod to load.
+fn ultrawide_mod() -> bool {
+    std::env::var_os("VICTORY_ULTRAWIDE_DLL").is_some_and(|p| !p.is_empty())
+}
+
+/// FSR with the ultrawide mod: once the mod has patched (or given up, a few seconds), the title's
+/// renderer selection is made FidelityFX's ([`fsr_4k::PICKER_FSR`]), so the PC FSR upscales to the
+/// mod's output size. Before the mod, it would have found other bytes there and patched nothing.
+#[cfg(windows)]
+unsafe fn select_fsr_after_mod(base: usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualProtect(at: *mut std::ffi::c_void, len: usize, protect: u32, old: *mut u32) -> i32;
+    }
+    let at = (base + fsr_4k::PICKER_AT) as *mut u8;
+    // The mod's last write there: its `cmovne` (+5) made nops.
+    let started = std::time::Instant::now();
+    // SAFETY: inside the mapped image.
+    while unsafe { std::ptr::read_volatile(at.add(5)) } != 0x90 && started.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut old = 0u32;
+    // SAFETY: eight bytes of the image's code, made writable for the copy and given back.
+    unsafe {
+        if VirtualProtect(at.cast(), 8, 0x40, &mut old) == 0 {
+            tracing::warn!("FSR with the ultrawide mod: renderer selection not writable; the game's own upscaler runs");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(fsr_4k::PICKER_FSR.as_ptr(), at, 8);
+        VirtualProtect(at.cast(), 8, old, &mut old);
+    }
+    tracing::info!(waited_ms = started.elapsed().as_millis() as u64, "FSR with the ultrawide mod: FidelityFX selected after the mod patched");
+}
+
+/// `VICTORY_ULTRAWIDE_DLL`: the community ultrawide mod (VI-Ultrawide), loaded
+/// here and not as a `dxgi.dll` beside the exe. Its patcher takes the first
+/// large program image it finds for the game and gives up when it is not: as a
+/// `dxgi.dll` it starts before the game is mapped and finds the AMD driver's
+/// DLL (141 MB) instead. Loaded now, with the game mapped and none of its code
+/// run, it finds the game; the wait gives its patcher thread time to finish
+/// before the title starts. Its own lines (`uw: ...`) go to the console.
+fn load_ultrawide_mod() {
+    let Some(path) = std::env::var_os("VICTORY_ULTRAWIDE_DLL").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::path::Path::new(&path).as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; the module stays loaded for the run.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        }
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!(path = %std::path::Path::new(&path).display(), error = %std::io::Error::last_os_error(), "ultrawide mod did not load");
+            return;
+        }
+        tracing::info!(path = %std::path::Path::new(&path).display(), "ultrawide mod loaded");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
 }

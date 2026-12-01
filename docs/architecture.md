@@ -15,17 +15,15 @@
                                          victory-hle ── host Windows (shared APIs)
                                             │ D3D12.X
                                             ▼
-                                         victory-gpu ─► host Vulkan
+                                         victory-gpu ─► host D3D12
                                             │ shaders at pipeline creation
                                             ▼
                                          victory-shader ◄─► cache_dir
 ```
 
-The host side is Vulkan only (`victory-gpu`'s `vk*` modules,
-[vulkan-backend.md](vulkan-backend.md)): the device, its queue, the swap chain
-the title's presents are shown through, and the title's pipelines made from
-its translated shaders. The title's draws, dispatches and copies are taken and
-counted, not run yet.
+Shaders are translated when the title creates a pipeline, from the bytes it
+passes, wherever it loaded them from (executable, archive, memory).
+Converting them ahead of time from files is only a warm-up.
 
 ## Crates
 
@@ -35,7 +33,7 @@ counted, not run yet.
 | `victory-pe` | read-only PE32+ and import-library analysis |
 | `victory-loader` | prepare, map, bind and start the title image |
 | `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host Vulkan (`vk.rs`) |
+| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `victory-shader` | Xbox shader containers → host shaders |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
@@ -99,7 +97,3 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
-
-The back end (`victory_shader::emit`) writes DXIL; `victory_shader::emit::spirv`
-turns that into SPIR-V through `dxil-spirv` for the Vulkan host
-([vulkan-backend.md](vulkan-backend.md)).

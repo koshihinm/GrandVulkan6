@@ -27,7 +27,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -92,14 +92,9 @@ extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
 }
 
 extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
-    release_with(this, || {})
-}
-
-fn release_with<T>(this: *mut Instance<T>, on_last: impl FnOnce()) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
-        on_last();
         // SAFETY: the last reference; created by `Instance::create`.
         drop(unsafe { Box::from_raw(this) });
     }
@@ -127,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() || out.is_null() {
+    if path.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -150,19 +145,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
+    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File { files, id: NEXT_FILE.fetch_add(1, Ordering::Relaxed) },
-    );
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    if walls_trace() != 0 {
-        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(file as usize, name);
+    // Only the walls trace reads the list, so it isn't kept without it.
+    if walls_trace() > 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     }
     put(out, file)
 }
@@ -236,16 +230,15 @@ extern "system" fn create_queue(
     )
 }
 
-/// The title asks for 32 MiB and stops if this fails. Give PC worker threads
-/// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
-/// starve the remaining cores.
+/// The title asks for 32 MiB and stops if this fails.
+///
+/// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
+/// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
+/// not starve the other cores); unset: what the title asks for.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -287,12 +280,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
-    /// Never given to another file object ([`decoded`]'s keys).
-    id: u64,
 }
-
-/// The next [`File::id`].
-static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,19 +459,10 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
-extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
-    release_with(this, || {
-        if walls_trace() != 0 {
-            // Remove the name before the object's address can be reused.
-            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
-        }
-    })
-}
-
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release_file as *const (),
+    release::<File> as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -652,38 +631,16 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1..=64).contains(n))
-            .unwrap_or(logical);
-        let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map(|p| p.clamp(-2, 2))
-            .unwrap_or(0);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || {
-                        #[cfg(windows)]
-                        if priority != 0 {
-                            // SAFETY: adjusts only this worker thread's scheduling priority.
-                            unsafe {
-                                windows_sys::Win32::System::Threading::SetThreadPriority(
-                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                    priority,
-                                );
-                            }
-                        }
-                        work(scheduler);
-                    })
+                    .spawn(|| work(scheduler))
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, priority, "dstorage: workers");
+        tracing::info!(workers = started, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -705,8 +662,9 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// Paths of live file objects while the walls trace is enabled.
-static WALLS_FILES: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(Default::default);
+/// The files opened, by the address of our file object, with their paths
+/// (for the walls trace: a request names its file by that address).
+static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
@@ -719,7 +677,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     } else {
         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let source = request.source as usize;
-        files.get(&source).cloned().unwrap_or_else(|| "?".to_string())
+        // From the back: an address used again names the file opened last.
+        files.iter().rev().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
     };
     let hr = match result {
         Ok(()) => 0,
@@ -1417,186 +1376,6 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// (Diagnostics) How often a decompressing request asks for what an earlier
-/// one already did (the same source, offset, sizes and options): whether
-/// a cache of decoded results would spare work. A line every 5 s.
-#[cfg(feature = "diagnostics")]
-mod repeats {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<(HashMap<(usize, u64, u32, u32, u64), u32>, std::time::Instant, [u64; 4])>> = Mutex::new(None);
-    pub(super) fn note(r: &super::Request) {
-        let key = (r.source as usize, r.offset, r.source_size, r.destination_size, r.options);
-        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let (seen, since, n) = g.get_or_insert_with(|| (HashMap::new(), std::time::Instant::now(), [0; 4]));
-        let count = seen.entry(key).or_insert(0);
-        *count += 1;
-        // Requests, of them repeats, their destination bytes, the repeats' bytes.
-        n[0] += 1;
-        n[2] += u64::from(r.destination_size);
-        if *count > 1 {
-            n[1] += 1;
-            n[3] += u64::from(r.destination_size);
-        }
-        if since.elapsed().as_secs() >= 5 {
-            let s = since.elapsed().as_secs_f64();
-            tracing::info!(
-                "dstorage decompressing requests per second: {:.0} ({:.1} MB), of them asked before {:.0} ({:.1} MB); distinct so far {}",
-                n[0] as f64 / s,
-                n[2] as f64 / s / 1e6,
-                n[1] as f64 / s,
-                n[3] as f64 / s / 1e6,
-                seen.len()
-            );
-            *n = [0; 4];
-            *since = std::time::Instant::now();
-            if seen.len() > 2_000_000 {
-                seen.clear();
-            }
-        }
-    }
-}
-
-/// Decoded results of requests from files, kept to be copied again
-/// (`KLBF_DSTORAGE_CACHE_MB`; unless given 512, or a thirty-second of the PC's
-/// memory if that is less; 0: none). From kroeeee-eeee's Linux fork.
-mod decoded {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    /// File id, offset, source size, destination size, options.
-    pub(super) type Key = (u64, u64, u32, u32, u64);
-
-    #[derive(Default)]
-    pub(super) struct Cache {
-        young: HashMap<Key, Arc<[u8]>>,
-        old: HashMap<Key, Arc<[u8]>>,
-        young_bytes: usize,
-    }
-
-    impl Cache {
-        pub(super) fn get(&mut self, key: &Key, budget: usize) -> Option<Arc<[u8]>> {
-            if let Some(b) = self.young.get(key) {
-                return Some(b.clone());
-            }
-            let b = self.old.remove(key)?;
-            self.young_bytes += b.len();
-            self.young.insert(*key, b.clone());
-            self.roll(budget);
-            Some(b)
-        }
-
-        pub(super) fn put(&mut self, key: Key, bytes: &[u8], budget: usize) {
-            if self.young.contains_key(&key) {
-                return;
-            }
-            self.young_bytes += bytes.len();
-            self.young.insert(key, Arc::from(bytes));
-            self.roll(budget);
-        }
-
-        /// The new generation full: the old one goes.
-        fn roll(&mut self, budget: usize) {
-            if self.young_bytes >= budget / 2 {
-                self.old = std::mem::take(&mut self.young);
-                self.young_bytes = 0;
-            }
-        }
-    }
-
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-
-    /// The default budget in MB for a PC with `total_mb` of memory.
-    pub(super) fn default_mb(total_mb: u64) -> usize {
-        if total_mb == 0 { 512 } else { (total_mb / 32).min(512) as usize }
-    }
-
-    fn budget() -> usize {
-        static MB: OnceLock<usize> = OnceLock::new();
-        *MB.get_or_init(|| {
-            std::env::var("KLBF_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
-                use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-                // SAFETY: plain data the call fills in.
-                let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-                m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-                // SAFETY: a sized structure.
-                let total = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys >> 20 } else { 0 };
-                default_mb(total)
-            })
-        }) << 20
-    }
-
-    /// The request's key, if its result may be kept (from a file, decompressed,
-    /// not too large).
-    pub(super) fn key(r: &super::Request) -> Option<Key> {
-        if budget() == 0 || r.options & super::MEMORY_SOURCE != 0 || r.options & (super::ZLIB | super::BCPACK) == 0 {
-            return None;
-        }
-        if r.destination_size as usize > budget() / 64 || r.source.is_null() {
-            return None;
-        }
-        // SAFETY: a file object we created; the title keeps it open while
-        // its requests run.
-        let id = unsafe { &*r.source.cast::<super::Instance<super::File>>() }.state.id;
-        Some((id, r.offset, r.source_size, r.destination_size, r.options))
-    }
-
-    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
-        let b = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.get(key, budget());
-        if b.is_some() {
-            count(true);
-        }
-        b
-    }
-
-    pub(super) fn put(key: Key, bytes: &[u8]) {
-        count(false);
-        CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Cache::default).put(key, bytes, budget());
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn two_generations_and_budget() {
-        let k = |n| (1, n, 10, 4, 1);
-        let mut c = Cache::default();
-        // Budget 16 bytes: the young generation rolls at 8.
-        c.put(k(0), &[1; 4], 16);
-        assert_eq!(&*c.get(&k(0), 16).unwrap(), &[1; 4]);
-        c.put(k(1), &[2; 4], 16); // 8 bytes: rolls, both now old
-        assert!(c.young.is_empty() && c.old.len() == 2);
-        // A hit in the old one moves it back to the young one.
-        assert_eq!(&*c.get(&k(1), 16).unwrap(), &[2; 4]);
-        assert!(c.young.contains_key(&k(1)) && !c.old.contains_key(&k(1)));
-        c.put(k(2), &[3; 4], 16); // rolls again: k(0), never hit, is gone
-        assert!(c.get(&k(0), 16).is_none());
-        assert!(c.get(&k(1), 16).is_some() && c.get(&k(2), 16).is_some());
-        assert_eq!(default_mb(8 * 1024), 256);
-        assert_eq!(default_mb(64 * 1024), 512);
-        assert_eq!(default_mb(0), 512);
-    }
-
-    /// Hits and decodes, a line every 10 s.
-    fn count(hit: bool) {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-        N[usize::from(hit)].fetch_add(1, Relaxed);
-        if let Ok(mut last) = LAST.try_lock() {
-            let since = *last.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed().as_secs() >= 10 {
-                let s = since.elapsed().as_secs_f64();
-                *last = Some(std::time::Instant::now());
-                let (miss, hit) = (N[0].swap(0, Relaxed), N[1].swap(0, Relaxed));
-                tracing::info!(
-                    "dstorage decoded results kept (KLBF_DSTORAGE_CACHE_MB): {:.0} copied from them a second, {:.0} decoded",
-                    hit as f64 / s,
-                    miss as f64 / s
-                );
-            }
-        }
-    }
-}
-
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1630,20 +1409,6 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    #[cfg(feature = "diagnostics")]
-    repeats::note(request);
-    // Decoded before: copied from the cache, nothing read or decoded.
-    let key = decoded::key(request);
-    if let Some(key) = key
-        && let Some(bytes) = decoded::get(&key)
-        && bytes.len() == size
-    {
-        return into_destination(request, size, |out| {
-            out.copy_from_slice(&bytes);
-            Ok(size)
-        })
-        .map_err(|hr| fail(hr, "copying from the cache"));
-    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1651,23 +1416,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
+        // The compressed bytes aren't needed past here: not held while BCPack unpacks.
+        drop(source);
         Cow::Owned(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| {
-        let n = match tables {
-            Some(tables) => bcpack::decode(bc, &source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-        }?;
-        if let Some(key) = key
-            && n == size
-        {
-            decoded::put(key, out);
-        }
-        Ok(n)
+    into_destination(request, size, |out| match tables {
+        Some(tables) => bcpack::decode(bc, &source, out, tables)
+            .map(|()| out.len())
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1827,6 +1586,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
+        victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
@@ -1843,10 +1603,23 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // Raw reads land through the kernel, which does not fault into the
+        // GPU side's guard on title buffers; open them first, and until the
+        // bytes are there.
+        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let filled = fill(out).map(drop);
+        drop(writing);
+        // Again now that the bytes are there: a texture looked at in between
+        // was uploaded without them (`xmem::pages_written`).
+        if super::xmem::stream_notice() {
+            victory_gpu::kernel_wrote_plain(request.destination as usize, len);
+        } else {
+            victory_gpu::title_memory_written(request.destination as usize, len, false);
+        }
+        return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -1884,7 +1657,9 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        return fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes()).map(drop);
+        super::xmem::pages_written(pages, offset, len);
+        return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1904,6 +1679,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }

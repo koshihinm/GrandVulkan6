@@ -517,16 +517,21 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        // A skipped frame or an input boundary can advance the decoder without
-        // producing samples. Publish only complete blocks, except the final
-        // padded tail. Limit empty steps so a broken looping voice cannot hold
-        // its lock or stall other voices for the whole decoding pass.
-        for _ in 0..8 {
-            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
-                break;
+        if xma_refill() {
+            // (codec-d/cool_fox fabb872a, `VICTORY_XMA_REFILL=1`.) A skipped
+            // frame or an input boundary can advance the decoder without
+            // producing samples: only whole blocks are published, but for the
+            // padded tail at the end, and at most 8 empty steps are taken so
+            // a broken looping voice holds neither its lock nor other voices.
+            for _ in 0..8 {
+                if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+                    break;
+                }
             }
-        }
-        if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+            if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+                return;
+            }
+        } else if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -557,22 +562,30 @@ fn pump(context: Context, voice: &mut Voice) {
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
+/// Whether an ended XMA voice goes on when the title gives it input again,
+/// and only whole blocks are published (`VICTORY_XMA_REFILL=1`, from
+/// codec-d/cool_fox fabb872a; off by default).
+fn xma_refill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_some_and(|v| v == "1"))
+}
+
 fn decode(context: Context, voice: &mut Voice) -> bool {
-    let valid = context.field(0, 20, 2);
     if voice.ended {
-        // The title can refill either input while the context stays enabled.
-        // Flush the previous tail once and leave the ring idle until a valid
-        // buffer is published. The decoder resets its overlap when flushed.
-        if valid == 0 {
+        // (`VICTORY_XMA_REFILL=1`: the title can refill either input while
+        // the context stays enabled; the voice goes on once a valid buffer is
+        // there, its decoder's overlap reset by the flush at its end.)
+        if !xma_refill() || context.field(0, 20, 2) == 0 {
             return false;
         }
         voice.ended = false;
         if context.field(2, 26, 5) == INPUT_INVALID {
-            context.set_field(2, 26, 6, 0);
+            context.set_field(2, 26, 5, 0);
         }
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
+    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
@@ -691,6 +704,17 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                        };
+                        // A 256-byte XMA block lasts 2.7 ms; keep decoding ahead of
+                        // thin-list and pipeline workers so high CPU load does not
+                        // starve the output ring into robotic/crackling audio.
+                        // SAFETY: GetCurrentThread is a pseudo-handle to this thread.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
