@@ -76,6 +76,14 @@ pub(crate) struct Bindings {
     raw: [Vec<u8>; 2],
     /// Where [`Bindings::sweep`] goes on from, in the view heap.
     sweep_at: u32,
+    /// The submission being recorded (set by the executor), and the last
+    /// one a draw's or dispatch's table window covered a slot naming each
+    /// resource.
+    pub(crate) now: u64,
+    used: HashMap<usize, u64>,
+    /// Slots made null because the image they named was freed for room:
+    /// encoded again when a table window covers them (not by the sweep).
+    lazy: std::collections::HashSet<u32>,
 }
 
 impl Bindings {
@@ -135,6 +143,9 @@ impl Bindings {
             strides,
             by_resource: HashMap::new(),
             slot_resource: HashMap::new(),
+            now: 0,
+            used: HashMap::new(),
+            lazy: std::collections::HashSet::new(),
             raw: [Vec::new(), Vec::new()],
             sweep_at: 0,
         })
@@ -206,6 +217,7 @@ impl Bindings {
             // Another view heap: what its slots name is found again.
             self.by_resource.clear();
             self.slot_resource.clear();
+            self.lazy.clear();
         }
         if heap.samplers {
             self.sampler_heap = Some(heap);
@@ -265,6 +277,24 @@ impl Bindings {
         }
     }
 
+    /// The last submission a table window covered a slot naming
+    /// `resource` (0: none since the start).
+    pub(crate) fn last_used(&self, resource: usize) -> u64 {
+        self.used.get(&resource).copied().unwrap_or(0)
+    }
+
+    /// Makes the slots naming `resource` null (its image is being freed for
+    /// room), to be encoded again when a draw's table window covers them.
+    pub(crate) fn forget(&mut self, resource: usize) {
+        let Some(slots) = self.by_resource.get(&resource) else { return };
+        let nulls: Vec<(u32, Encoded)> = slots.iter().map(|&i| (i, Encoded::Null)).collect();
+        self.lazy.extend(slots.iter().copied());
+        for chunk in nulls.chunks(BATCH) {
+            self.write(chunk);
+        }
+        self.used.remove(&resource);
+    }
+
     /// Whether a view heap slot names `resource`.
     pub(crate) fn named(&self, resource: usize) -> bool {
         self.by_resource.contains_key(&resource)
@@ -303,6 +333,13 @@ impl Bindings {
     /// call reports: the slots a draw's tables point at are looked at before
     /// it runs.
     pub(crate) fn refresh(&mut self, samplers: bool, first: u32, count: u32, memory: &mut TitleMemory, images: &mut dyn Images) {
+        self.look(samplers, first, count, true, memory, images);
+    }
+
+    /// [`Bindings::refresh`]; `table`: the window a draw or dispatch reads
+    /// (its slots' textures are in use now, and slots nulled for room are
+    /// encoded again), else the sweep.
+    fn look(&mut self, samplers: bool, first: u32, count: u32, table: bool, memory: &mut TitleMemory, images: &mut dyn Images) {
         let Some(heap) = (if samplers { self.sampler_heap } else { self.view_heap }) else { return };
         let step = if samplers { 16 } else { 32 };
         let end = first.saturating_add(count).min(heap.count).min(self.usable(samplers));
@@ -322,9 +359,22 @@ impl Bindings {
         let mut changed = Vec::new();
         for (k, bytes) in now.chunks_exact(step).enumerate() {
             let at = (first as usize + k) * step;
+            let slot = first + k as u32;
             if raw[at..at + step] != *bytes {
                 raw[at..at + step].copy_from_slice(bytes);
-                changed.push(first + k as u32);
+                changed.push(slot);
+                if !samplers {
+                    self.lazy.remove(&slot);
+                }
+            } else if table && !samplers && !self.lazy.is_empty() && self.lazy.remove(&slot) {
+                changed.push(slot);
+            }
+        }
+        if table && !samplers {
+            for slot in first..end {
+                if let Some(&r) = self.slot_resource.get(&slot) {
+                    self.used.insert(r, self.now);
+                }
             }
         }
         if !changed.is_empty() {
@@ -345,10 +395,10 @@ impl Bindings {
             }
             let first = self.sweep_at;
             self.sweep_at = first.saturating_add(slots);
-            self.refresh(false, first, slots, memory, images);
+            self.look(false, first, slots, false, memory, images);
         }
         if let Some(heap) = self.sampler_heap {
-            self.refresh(true, 0, heap.count, memory, images);
+            self.look(true, 0, heap.count, false, memory, images);
         }
     }
 

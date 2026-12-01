@@ -197,6 +197,8 @@ pub struct Allocator {
     types: Vec<vk::MemoryPropertyFlags>,
     granularity: u64,
     atom: u64,
+    /// The largest device-local heap's size.
+    card: u64,
     state: Mutex<State>,
 }
 
@@ -218,11 +220,18 @@ impl Allocator {
             .collect();
         let pools = types.iter().map(|_| Pool::default()).collect();
         let count = types.len();
+        let card = memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
         Arc::new(Self {
             device: host.device.clone(),
             types,
             granularity: limits.buffer_image_granularity.max(1),
             atom: limits.non_coherent_atom_size.max(1),
+            card,
             state: Mutex::new(State {
                 pools,
                 allocated: vec![0; count],
@@ -385,6 +394,17 @@ impl Allocator {
             unsafe { self.device.free_memory(block.memory, None) };
             state.allocated[t] = state.allocated[t].saturating_sub(BLOCK_SIZE);
         }
+    }
+
+    /// Bytes of device-local memory allocated, and the card's (largest
+    /// device-local heap's) size.
+    pub fn on_card(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = (0..self.types.len())
+            .filter(|&t| self.types[t].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .map(|t| state.allocated[t])
+            .sum();
+        (used, self.card)
     }
 
     /// Per memory type in use: whether it is on the card, MiB allocated

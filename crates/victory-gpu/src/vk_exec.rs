@@ -1920,6 +1920,43 @@ impl Exec {
                     .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k)),
             );
         }
+        // Short of room (a texture found memory full, or over 60% of the
+        // card taken): the reloadable images no draw has read for longest go too,
+        // their slots made null until a draw's table window reaches them
+        // again (then made and uploaded anew).
+        let (taken, card) = self.allocator.on_card();
+        let pressed = !self.starved.is_empty() || (card > 0 && taken > card / 5 * 3);
+        if pressed && let Some(mut bindings) = self.bindings.take() {
+            let now = self.stats.submissions;
+            let mut idle: Vec<(u64, usize, u64)> = self
+                .images
+                .iter()
+                .filter(|(k, i)| {
+                    i.desc.flags & gpu_written == 0
+                        && i.writes[0] == 0
+                        && i.writes[1] == 0
+                        && i.aspect == vk::ImageAspectFlags::COLOR
+                        && !gone.contains(k)
+                })
+                .map(|(&k, i)| (bindings.last_used(k), k, i.image.allocation.size))
+                .filter(|&(used, _, _)| used + 4 < now)
+                .collect();
+            idle.sort_unstable();
+            // Down to half the card, and at least a quarter of the idle ones
+            // when memory ran out.
+            let target = card / 2;
+            let mut freed = 0u64;
+            let least = if self.starved.is_empty() { 0 } else { idle.len() / 4 };
+            for (n, &(_, k, size)) in idle.iter().enumerate() {
+                if n >= least && taken.saturating_sub(freed) <= target {
+                    break;
+                }
+                bindings.forget(k);
+                gone.insert(k);
+                freed += size;
+            }
+            self.bindings = Some(bindings);
+        }
         if gone.is_empty() {
             return;
         }
@@ -2044,6 +2081,7 @@ impl Exec {
         self.relook();
         // A slice of the view heap looked at again, every submission.
         if let (Some(mut memory), Some(mut bindings)) = (self.memory.take(), self.bindings.take()) {
+            bindings.now = self.stats.submissions;
             bindings.sweep(SWEEP_SLOTS, &mut memory, self);
             self.memory = Some(memory);
             self.bindings = Some(bindings);
