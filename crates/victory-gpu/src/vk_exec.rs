@@ -1882,39 +1882,51 @@ impl Exec {
         self.images.get_mut(&key)
     }
 
-    /// Frees the images of textures in placed memory that no view heap slot
-    /// names: the title has moved on from them (streamed out, or the
+    /// Frees the images of resources the title released, and of textures
+    /// in placed memory that no view heap slot names: the title has moved
+    /// on from them (streamed out, or the
     /// memory given to another texture). One named again later is made and
     /// uploaded again. Call only once the last submission is done.
     fn evict(&mut self) {
-        let Some(bindings) = self.bindings.as_ref() else {
-            return;
-        };
-        let gone: Vec<usize> = self
-            .images
-            .keys()
-            .copied()
-            .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k))
-            .collect();
-        for key in gone {
-            let Some(old) = self.images.remove(&key) else {
-                continue;
-            };
-            let raw = ash::vk::Handle::as_raw(old.handle()) as usize;
-            let mask = !(3usize << 62);
-            let dead: Vec<_> = self
-                .views
-                .keys()
-                .filter(|k| k.0 & mask == raw & mask)
-                .copied()
-                .collect();
-            for k in dead {
-                if let Some(v) = self.views.remove(&k) {
-                    self.dead_views.push(v);
-                }
+        // The images of resources the title released.
+        let mut gone: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for key in crate::resource::take_released() {
+            self.refused.remove(&key);
+            if self.images.contains_key(&key) {
+                gone.insert(key);
             }
-            self.graveyard.push(old);
-            self.evicted += 1;
+        }
+        if let Some(bindings) = self.bindings.as_ref() {
+            gone.extend(
+                self.images
+                    .keys()
+                    .copied()
+                    .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k)),
+            );
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mask = !(3usize << 62);
+        let mut handles = std::collections::HashSet::new();
+        for key in gone {
+            if let Some(old) = self.images.remove(&key) {
+                handles.insert(ash::vk::Handle::as_raw(old.handle()) as usize & mask);
+                self.graveyard.push(old);
+                self.evicted += 1;
+            }
+        }
+        // Their views, in one pass.
+        let dead: Vec<_> = self
+            .views
+            .keys()
+            .filter(|k| handles.contains(&(k.0 & mask)))
+            .copied()
+            .collect();
+        for k in dead {
+            if let Some(v) = self.views.remove(&k) {
+                self.dead_views.push(v);
+            }
         }
     }
 
