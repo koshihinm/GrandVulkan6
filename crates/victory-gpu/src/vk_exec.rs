@@ -2845,6 +2845,11 @@ pub(crate) fn work_report() -> Vec<String> {
     let mut lines = vec![
         format!("run: {:?}", t.run),
         format!("image memory: {}", memory.join(", ")),
+        format!(
+            "device memory (on the card?, MiB allocated, MiB used): {:?}; title memory imported {} MiB",
+            exec.allocator.usage(),
+            exec.memory.as_ref().map_or(0, |m| m.imported_bytes() >> 20)
+        ),
         format!("skipped: {:?}", t.skipped),
         format!(
             "images: {} (textures in placed memory: {} seen, {} freed unused since the start), refused {}, waiting for memory {}",

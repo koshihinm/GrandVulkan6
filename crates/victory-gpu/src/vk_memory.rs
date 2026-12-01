@@ -151,6 +151,10 @@ struct Pool {
 
 struct State {
     pools: Vec<Pool>,
+    /// Per memory type: bytes of device memory allocated (blocks and
+    /// memory of its own), and bytes handed out of it.
+    allocated: Vec<u64>,
+    used: Vec<u64>,
 }
 
 // SAFETY: the raw pointers in `Block` are mappings of device memory that are
@@ -213,12 +217,17 @@ impl Allocator {
             .map(|t| t.property_flags)
             .collect();
         let pools = types.iter().map(|_| Pool::default()).collect();
+        let count = types.len();
         Arc::new(Self {
             device: host.device.clone(),
             types,
             granularity: limits.buffer_image_granularity.max(1),
             atom: limits.non_coherent_atom_size.max(1),
-            state: Mutex::new(State { pools }),
+            state: Mutex::new(State {
+                pools,
+                allocated: vec![0; count],
+                used: vec![0; count],
+            }),
         })
     }
 
@@ -241,6 +250,11 @@ impl Allocator {
 
         if size > BLOCK_SIZE / 2 {
             let (memory, mapped) = self.new_memory(type_index, size, host_visible)?;
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.allocated[type_index as usize] += size;
+                state.used[type_index as usize] += size;
+            }
             return Ok(Allocation {
                 memory,
                 offset: 0,
@@ -253,11 +267,13 @@ impl Allocator {
             });
         }
 
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
         let pool = &mut state.pools[type_index as usize];
         for (n, block) in pool.blocks.iter_mut().enumerate() {
             let Some(block) = block else { continue };
             if let Some(offset) = block.free.alloc(size, align) {
+                state.used[type_index as usize] += size;
                 return Ok(Self::piece(
                     block, n as u32, type_index, offset, size, coherent,
                 ));
@@ -282,6 +298,8 @@ impl Allocator {
         };
         let piece = Self::piece(&block, slot as u32, type_index, offset, size, coherent);
         pool.blocks[slot] = Some(block);
+        state.allocated[type_index as usize] += BLOCK_SIZE;
+        state.used[type_index as usize] += size;
         Ok(piece)
     }
 
@@ -341,12 +359,15 @@ impl Allocator {
     /// Gives an allocation back. The resource using it must be destroyed
     /// first and the GPU done with it.
     pub fn free(&self, allocation: &Allocation) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let t = allocation.type_index as usize;
+        state.used[t] = state.used[t].saturating_sub(allocation.size);
         if allocation.block == u32::MAX {
+            state.allocated[t] = state.allocated[t].saturating_sub(allocation.size);
             // SAFETY: a block of its own, ours alone.
             unsafe { self.device.free_memory(allocation.memory, None) };
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pool = &mut state.pools[allocation.type_index as usize];
         let Some(block) = pool.blocks[allocation.block as usize].as_mut() else {
             return;
@@ -362,7 +383,24 @@ impl Allocator {
         {
             // SAFETY: nothing is allocated in it any more.
             unsafe { self.device.free_memory(block.memory, None) };
+            state.allocated[t] = state.allocated[t].saturating_sub(BLOCK_SIZE);
         }
+    }
+
+    /// Per memory type in use: whether it is on the card, MiB allocated
+    /// from the device, and MiB of that handed out (for the log).
+    pub fn usage(&self) -> Vec<(bool, u64, u64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (0..self.types.len())
+            .filter(|&t| state.allocated[t] > 0)
+            .map(|t| {
+                (
+                    self.types[t].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                    state.allocated[t] >> 20,
+                    state.used[t] >> 20,
+                )
+            })
+            .collect()
     }
 
     /// Flush range for `[offset, offset + len)` of `allocation`, widened to
