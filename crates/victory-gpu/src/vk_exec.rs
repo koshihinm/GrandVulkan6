@@ -1934,11 +1934,44 @@ impl Exec {
             .image(image.handle())
             .subresource_range(whole(image));
         let barriers = [barrier];
-        // SAFETY: recording; the image is ours.
+        let range = whole(image);
+        // SAFETY: recording; the image is ours, in GENERAL after the barrier
+        // and made with transfer-destination use.
         unsafe {
             device.cmd_pipeline_barrier2(
                 commands,
                 &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+            // A new image starts as zeros, not as whatever its memory last
+            // held (another image's, once images are freed): what the title
+            // never writes reads black, as on the console's fresh memory.
+            if image.aspect == vk::ImageAspectFlags::COLOR {
+                if !is_compressed(image.format) {
+                    device.cmd_clear_color_image(
+                        commands,
+                        image.handle(),
+                        vk::ImageLayout::GENERAL,
+                        &vk::ClearColorValue::default(),
+                        &[range],
+                    );
+                }
+            } else {
+                device.cmd_clear_depth_stencil_image(
+                    commands,
+                    image.handle(),
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearDepthStencilValue::default(),
+                    &[range],
+                );
+            }
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            device.cmd_pipeline_barrier2(
+                commands,
+                &vk::DependencyInfo::default().memory_barriers(&after),
             );
         }
         image.ready = true;
@@ -3422,15 +3455,15 @@ impl Images for Exec {
         // SAFETY: plain creation over our image.
         let view = unsafe { gpu.device.create_image_view(&info, None) }.ok()?;
         if needs_prepare {
-            // A texture read before anything wrote it: moved to GENERAL now.
-            if let Ok(mut c) = gpu.create_command_context()
-                && let Some(image) = self.images.get_mut(&resource)
+            // A texture read before anything wrote it: moved to GENERAL (and
+            // zeroed) with the uploads, ahead of the submission's commands.
+            if self.uploads.is_none()
+                && let Ok(c) = gpu.create_command_context()
             {
+                self.uploads = Some((c, Vec::new()));
+            }
+            if let (Some((c, _)), Some(image)) = (self.uploads.as_ref(), self.images.get_mut(&resource)) {
                 Exec::prepare(&gpu.device, c.buffer, image);
-                // SAFETY: recording since creation.
-                if unsafe { c.end() }.is_ok() {
-                    let _ = gpu.submit_command_buffers(&[c.buffer]);
-                }
             }
         }
         self.views.insert(key, view);
