@@ -906,6 +906,8 @@ pub(crate) fn placed_texture(address: u64, words: &[u32; 14]) -> Option<This> {
         backing: Backing::Address(address as *mut u8),
     });
     let at = Box::into_raw(resource) as usize;
+    // The list's own reference: a title release never frees it.
+    object::add_ref(at as This);
     placed.insert(address, at);
     Some(at as This)
 }
