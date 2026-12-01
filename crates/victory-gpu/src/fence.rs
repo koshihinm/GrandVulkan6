@@ -62,6 +62,12 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    #[cfg(windows)]
+    // SAFETY: the title passed an event handle.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
+    };
+    #[cfg(not(windows))]
     let _ = event;
 }
 
@@ -119,6 +125,7 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
+    crate::queue::release_held(false);
     S_OK
 }
 

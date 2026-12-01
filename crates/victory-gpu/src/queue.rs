@@ -35,8 +35,118 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    /// What the queue was given after a wait for a fence that had not been
+    /// reached, in order; it runs when the fence gets there.
+    held: std::sync::Mutex<Vec<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+/// One thing a waiting queue holds back.
+enum Held {
+    /// The queue waits for the fence (its address) to reach the value.
+    Wait(usize, u64),
+    /// A submission's commands, taken from the title's lists when it was
+    /// made (the title may reset them meanwhile).
+    Run(Vec<crate::record::Cmd>),
+    /// A signal of the queue's, due after what it holds before it.
+    Signal(usize, u64),
+}
+
+/// The queues that hold something (their addresses).
+static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
+/// and every submission runs when it is made (as before).
+fn waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Adds `what()` to what the queue holds, if it holds anything (it waits
+/// for a fence): whether it was added.
+fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let mut held = lock(&queue(this).held);
+    if held.is_empty() {
+        return false;
+    }
+    held.push(what());
+    true
+}
+
+/// Runs what waiting queues hold as far as their fences have been reached
+/// (`all`: all of it), each queue's in the order it was given. Called
+/// where a fence may have moved: after a signal and after a submission (a
+/// list's bottom-of-pipe write may be into a fence).
+pub(crate) fn release_held(all: bool) {
+    // One caller at a time, so a queue's submissions keep their order.
+    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if lock(&WAITING).is_empty() {
+        return;
+    }
+    let _one = lock(&RELEASING);
+    loop {
+        let queues = lock(&WAITING).clone();
+        let mut moved = false;
+        for q in queues {
+            // What is due now, taken out under the queue's lock and run
+            // without it (a submission may signal or be given more).
+            let mut due = Vec::new();
+            {
+                // SAFETY: a live queue: one released is taken off the list.
+                let held = unsafe { &(*(q as *const Queue)).held };
+                let mut held = lock(held);
+                loop {
+                    match held.first() {
+                        None => break,
+                        Some(&Held::Wait(fence, value))
+                            if !all && crate::fence::completed(fence as This) < value =>
+                        {
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                    let next = held.remove(0);
+                    let wait = matches!(next, Held::Wait(..));
+                    due.push(next);
+                    // A wait taken: what follows it is looked at again
+                    // once what it stood behind has run.
+                    if !wait && matches!(held.first(), Some(Held::Wait(..))) {
+                        break;
+                    }
+                }
+                if held.is_empty() {
+                    lock(&WAITING).retain(|&w| w != q);
+                }
+            }
+            for h in due {
+                moved = true;
+                match h {
+                    Held::Wait(..) => {}
+                    Held::Run(cmds) => {
+                        if all {
+                            static ONCE: std::sync::Once = std::sync::Once::new();
+                            ONCE.call_once(|| {
+                                tracing::warn!("a queue still held a submission at a present: its fence was not reached; it runs now");
+                            });
+                        }
+                        crate::vk_exec::run_commands(cmds);
+                    }
+                    Held::Signal(fence, value) => crate::fence::set(fence as This, value),
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+}
 
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
@@ -62,6 +172,7 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        held: std::sync::Mutex::new(Vec::new()),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -108,6 +219,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    // The last reference: off the waiting list first.
+    // SAFETY: `this` is one of our queues.
+    if unsafe { &*this }.refs.load(Ordering::Acquire) == 1 {
+        lock(&WAITING).retain(|&w| w != this as usize);
+    }
     object::release_boxed::<Queue>(this)
 }
 
@@ -118,10 +234,18 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
-    let _ = this;
     // SAFETY: the title passes `count` lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    crate::vk_exec::execute(lists);
+    let cmds = crate::vk_exec::commands_of(lists);
+    let mut cmds = Some(cmds);
+    if hold(this, || Held::Run(cmds.take().unwrap_or_default())) {
+        return;
+    }
+    if let Some(cmds) = cmds {
+        crate::vk_exec::run_commands(cmds);
+    }
+    // Its bottom-of-pipe writes may have moved a fence another queue waits for.
+    release_held(false);
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -156,9 +280,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     // A queue that waits signals after what it holds.
-    // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
-    let _ = this;
+    if hold(this, || Held::Signal(fence as usize, value)) {
+        return S_OK;
+    }
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
@@ -173,7 +297,19 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
-    let _ = (this, value);
+    if this.is_null() || !waits() {
+        return S_OK;
+    }
+    let mut held = lock(&queue(this).held);
+    if held.is_empty() && crate::fence::completed(fence) >= value {
+        return S_OK;
+    }
+    let first = held.is_empty();
+    held.push(Held::Wait(fence as usize, value));
+    drop(held);
+    if first {
+        lock(&WAITING).push(this as usize);
+    }
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
@@ -271,6 +407,7 @@ extern "system" fn present(
     // and what that frees runs in its own order, before anything is forced.
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
+    release_held(true);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

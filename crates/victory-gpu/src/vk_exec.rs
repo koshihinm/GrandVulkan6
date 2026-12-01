@@ -2687,13 +2687,18 @@ fn quarantine(hashes: &[String]) {
 /// Set once the device is lost: nothing more is recorded.
 static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Runs the commands of `lists`, in order, as one submission.
-pub(crate) fn execute(lists: &[This]) {
-    let Some(exec) = exec() else { return };
-    let cmds: Vec<Cmd> = lists
+/// The commands of `lists`, in order, taken now (the title may reset its
+/// lists before a held submission runs).
+pub(crate) fn commands_of(lists: &[This]) -> Vec<Cmd> {
+    lists
         .iter()
         .flat_map(|&l| crate::list::commands(l))
-        .collect();
+        .collect()
+}
+
+/// Runs a submission's commands ([`commands_of`]).
+pub(crate) fn run_commands(cmds: Vec<Cmd>) {
+    let Some(exec) = exec() else { return };
     if cmds.is_empty() {
         return;
     }
