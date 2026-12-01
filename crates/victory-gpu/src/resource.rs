@@ -909,6 +909,10 @@ pub(crate) fn placed_texture(address: u64, words: &[u32; 14]) -> Option<This> {
     // The list's own reference: a title release never frees it.
     object::add_ref(at as This);
     placed.insert(address, at);
+    PLACED_OBJECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(at);
     Some(at as This)
 }
 
@@ -926,6 +930,18 @@ fn same_desc(a: &ResourceDesc, b: &ResourceDesc) -> bool {
         && a.layout == b.layout
         && a.flags == b.flags
 }
+
+/// Whether `this` is a resource object [`placed_texture`] made.
+pub(crate) fn is_placed_texture(this: usize) -> bool {
+    PLACED_OBJECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&this)
+}
+
+/// The objects in [`PLACED_TEXTURES`], to tell them from the title's.
+static PLACED_OBJECTS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The placed textures made so far (for the report).
 pub(crate) fn placed_textures() -> usize {

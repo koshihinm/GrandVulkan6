@@ -68,6 +68,8 @@ pub(crate) struct Bindings {
     /// The view heap's slots that name each resource (by its object), for
     /// encoding them again when its image is replaced.
     by_resource: HashMap<usize, std::collections::HashSet<u32>>,
+    /// The resource each view heap slot names now (the other way round).
+    slot_resource: HashMap<u32, usize>,
     /// The bytes each slot was last encoded from, as [`Bindings::refresh`]
     /// and [`Bindings::sweep`] see them: the view heap's (32 a slot), the
     /// sampler heap's (16 a slot).
@@ -132,6 +134,7 @@ impl Bindings {
             filled: Vec::new(),
             strides,
             by_resource: HashMap::new(),
+            slot_resource: HashMap::new(),
             raw: [Vec::new(), Vec::new()],
             sweep_at: 0,
         })
@@ -199,6 +202,11 @@ impl Bindings {
     /// then every slot the title wrote.
     fn whole(&mut self, heap: VisibleHeap, memory: &mut TitleMemory, images: &mut dyn Images) {
         let started = std::time::Instant::now();
+        if !heap.samplers {
+            // Another view heap: what its slots name is found again.
+            self.by_resource.clear();
+            self.slot_resource.clear();
+        }
         if heap.samplers {
             self.sampler_heap = Some(heap);
         } else {
@@ -234,6 +242,34 @@ impl Bindings {
         );
     }
 
+    /// Notes that view heap slot `i` names `resource` now (and no longer
+    /// what it named before).
+    fn names(&mut self, i: u32, resource: Option<usize>) {
+        let old = match resource {
+            Some(r) => self.slot_resource.insert(i, r),
+            None => self.slot_resource.remove(&i),
+        };
+        if old == resource {
+            return;
+        }
+        if let Some(o) = old
+            && let Some(set) = self.by_resource.get_mut(&o)
+        {
+            set.remove(&i);
+            if set.is_empty() {
+                self.by_resource.remove(&o);
+            }
+        }
+        if let Some(r) = resource {
+            self.by_resource.entry(r).or_default().insert(i);
+        }
+    }
+
+    /// Whether a view heap slot names `resource`.
+    pub(crate) fn named(&self, resource: usize) -> bool {
+        self.by_resource.contains_key(&resource)
+    }
+
     /// Encodes `slots` of `heap` from their records.
     fn encode(&mut self, heap: VisibleHeap, slots: impl Iterator<Item = u32>, memory: &mut TitleMemory, images: &mut dyn Images) {
         let limit = self.usable(heap.samplers);
@@ -246,9 +282,7 @@ impl Bindings {
                 Encoded::Sampler(self.sampler(view.as_ref()))
             } else {
                 self.stride(i, view.as_ref());
-                if let Some(View::Shader(r, _) | View::Unordered(r, _, _)) = view.as_ref() {
-                    self.by_resource.entry(*r).or_default().insert(i);
-                }
+                self.names(i, view.as_ref().and_then(resource_of));
                 self.resource(view.as_ref(), memory, images)
             };
             pending.push((i, encoded));
@@ -676,6 +710,20 @@ fn elements(data: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool) -> B
         crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
     };
     BufferView { start: data + first * element, size: u64::from(count) * element, stride, raw, format }
+}
+
+/// The texture a view names: its resource object, or the one standing for
+/// a texture in placed memory.
+fn resource_of(view: &View) -> Option<usize> {
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => Some(*r),
+        View::Placed(_, resource, d) if resource[0] != 1 => crate::resource::placed_texture(
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            resource,
+        )
+        .map(|t| t as usize),
+        _ => None,
+    }
 }
 
 /// `view` as a buffer view, if it is one.

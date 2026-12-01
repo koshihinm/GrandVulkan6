@@ -83,6 +83,11 @@ struct Exec {
     /// staging buffers: submitted ahead of the next submission's commands,
     /// in the same batch, instead of one wait each.
     uploads: Option<(crate::vk_gpu::VkCommandContext, Vec<crate::vk_memory::VkBuffer>)>,
+    /// Textures that found the card's memory full: their heap slots are
+    /// encoded again once [`Exec::evict`] has made room.
+    starved: Vec<usize>,
+    /// Images freed by [`Exec::evict`] since the start.
+    evicted: u64,
     /// Resources whose image was replaced: the heap slots that name them
     /// are encoded again (their descriptors named the old image's views).
     stale: Vec<usize>,
@@ -325,6 +330,8 @@ impl Exec {
             graveyard: Vec::new(),
             dead_views: Vec::new(),
             uploads: None,
+            starved: Vec::new(),
+            evicted: 0,
             stale: Vec::new(),
             stats: Stats::default(),
             views: HashMap::new(),
@@ -1851,6 +1858,20 @@ impl Exec {
                     );
                     self.upload(key);
                 }
+                Err(why) if why.contains("OUT_OF_DEVICE_MEMORY") => {
+                    // Not for good: tried again once unused images are freed.
+                    if !self.starved.contains(&key) {
+                        self.starved.push(key);
+                        if self.starved.len().is_power_of_two() {
+                            tracing::warn!(
+                                ?desc,
+                                waiting = self.starved.len(),
+                                "the card's memory is full: textures wait for room"
+                            );
+                        }
+                    }
+                    return None;
+                }
                 Err(why) => {
                     tracing::warn!(?desc, why, "a title texture has no Vulkan image");
                     self.refused.insert(key, (desc, why));
@@ -1859,6 +1880,42 @@ impl Exec {
             }
         }
         self.images.get_mut(&key)
+    }
+
+    /// Frees the images of textures in placed memory that no view heap slot
+    /// names: the title has moved on from them (streamed out, or the
+    /// memory given to another texture). One named again later is made and
+    /// uploaded again. Call only once the last submission is done.
+    fn evict(&mut self) {
+        let Some(bindings) = self.bindings.as_ref() else {
+            return;
+        };
+        let gone: Vec<usize> = self
+            .images
+            .keys()
+            .copied()
+            .filter(|&k| !bindings.named(k) && crate::resource::is_placed_texture(k))
+            .collect();
+        for key in gone {
+            let Some(old) = self.images.remove(&key) else {
+                continue;
+            };
+            let raw = ash::vk::Handle::as_raw(old.handle()) as usize;
+            let mask = !(3usize << 62);
+            let dead: Vec<_> = self
+                .views
+                .keys()
+                .filter(|k| k.0 & mask == raw & mask)
+                .copied()
+                .collect();
+            for k in dead {
+                if let Some(v) = self.views.remove(&k) {
+                    self.dead_views.push(v);
+                }
+            }
+            self.graveyard.push(old);
+            self.evicted += 1;
+        }
     }
 
     /// Moves `image` to `GENERAL` if it is new.
@@ -2325,6 +2382,13 @@ impl Exec {
         }
         gpu.submit_command_buffers(&batch)?;
         drop(uploads);
+        // Every few submissions, and whenever memory ran out: images of
+        // textures in placed memory that no heap slot names any more go.
+        if !self.starved.is_empty() || self.stats.submissions.is_multiple_of(8) {
+            self.evict();
+            let starved = std::mem::take(&mut self.starved);
+            self.stale.extend(starved);
+        }
         // The card is done with what the submission used (it was waited for).
         for v in self.dead_views.drain(..) {
             // SAFETY: made on this device; nothing recorded uses it any more.
@@ -2700,10 +2764,12 @@ pub(crate) fn work_report() -> Vec<String> {
         format!("run: {:?}", t.run),
         format!("skipped: {:?}", t.skipped),
         format!(
-            "images: {} ({} of them textures in placed memory), refused {}",
+            "images: {} (textures in placed memory: {} seen, {} freed unused since the start), refused {}, waiting for memory {}",
             exec.images.len(),
             crate::resource::placed_textures(),
-            exec.refused.len()
+            exec.evicted,
+            exec.refused.len(),
+            exec.starved.len()
         ),
     ];
     let mut targets: Vec<(String, u64)> = t.targets.into_iter().collect();
