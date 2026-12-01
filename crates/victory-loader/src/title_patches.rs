@@ -109,6 +109,15 @@ pub fn title_watchdog_kept() -> bool {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply_asked(base: usize, size: usize) {
+    // The code around the frame watchdog's own store to address 0
+    // (+0x2215c35, reached after its hook returns), for the log: another
+    // way to it than the 30 s count ended a run with both changes made.
+    const AROUND: usize = 0x2215c00;
+    if AROUND + 0x60 <= size {
+        // SAFETY: inside the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts((base + AROUND) as *const u8, 0x60) };
+        tracing::info!(at = format_args!("{AROUND:#x}"), bytes = format_args!("{bytes:02x?}"), "the title's frame watchdog's code");
+    }
     if title_watchdog_kept() {
         tracing::info!("the title's watchdogs kept (VICTORY_TITLE_WATCHDOG=1)");
         return;
